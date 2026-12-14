@@ -180,7 +180,7 @@ export default function App() {
     }));
   };
 
-  // --- 할 일 CRUD & 양방향 진도/수업시간 연동 ---
+  // --- 할 일 CRUD & 양방향 진도 연동 ---
   const handleAddTask = (payload) => {
     const newTask = {
       id: uid('task'),
@@ -200,85 +200,12 @@ export default function App() {
       rangeStart: Number(payload.rangeStart) || 0,
       rangeEnd: Number(payload.rangeEnd) || 0,
       createdRangeLogId: '',
-      lectureMinutes: Math.max(0, Math.floor(Number(payload.lectureMinutes) || 0)),
-      createdSessionId: '',
     };
 
     setState((prev) => ({
       ...prev,
       studyTasks: [newTask, ...prev.studyTasks],
     }));
-  };
-
-  const handleUpdateTaskLectureMinutes = (taskId, rawMinutes) => {
-    const mins = Math.max(0, Math.min(1440, Math.floor(Number(rawMinutes) || 0)));
-
-    setState((prev) => {
-      const target = prev.studyTasks.find((t) => t.id === taskId);
-      if (!target) return prev;
-
-      let nextStudySessions = prev.studySessions;
-      let nextCreatedSessionId = target.createdSessionId || '';
-
-      if (target.completed && target.studyType === '수업') {
-        if (mins > 0) {
-          if (
-            nextCreatedSessionId &&
-            prev.studySessions.some((s) => s.id === nextCreatedSessionId)
-          ) {
-            nextStudySessions = prev.studySessions.map((s) =>
-              s.id === nextCreatedSessionId
-                ? {
-                    ...s,
-                    durationSec: mins * 60,
-                    title: target.title,
-                    subjectId: target.subjectId,
-                  }
-                : s
-            );
-          } else {
-            const newSessId = uid('sess');
-            nextCreatedSessionId = newSessId;
-            nextStudySessions = [
-              {
-                id: newSessId,
-                date: target.date || getKstToday(),
-                subjectId: target.subjectId,
-                taskId: target.id,
-                title: target.title,
-                studyType: '수업',
-                durationSec: mins * 60,
-                source: 'lecture_task',
-                startedAt: '',
-                endedAt: '',
-                memo: '수업 할 일 완료 반영',
-              },
-              ...prev.studySessions,
-            ];
-          }
-        } else if (nextCreatedSessionId) {
-          const removeSessId = nextCreatedSessionId;
-          nextCreatedSessionId = '';
-          nextStudySessions = prev.studySessions.filter((s) => s.id !== removeSessId);
-        }
-      }
-
-      const nextTasks = prev.studyTasks.map((t) =>
-        t.id === taskId
-          ? {
-              ...t,
-              lectureMinutes: mins,
-              createdSessionId: nextCreatedSessionId,
-            }
-          : t
-      );
-
-      return {
-        ...prev,
-        studyTasks: nextTasks,
-        studySessions: nextStudySessions,
-      };
-    });
   };
 
   const handleToggleTask = (taskId) => {
@@ -291,9 +218,7 @@ export default function App() {
       const nextCompleted = !target.completed;
       let nextCourses = prev.courses;
       let nextTextbooks = prev.textbooks;
-      let nextStudySessions = prev.studySessions;
       let nextCreatedRangeLogId = target.createdRangeLogId || '';
-      let nextCreatedSessionId = target.createdSessionId || '';
 
       // 1) [수업] 할 일 -> 강좌 차시 완료 상태 동기화 (대수·미적1 / 확통 트랙 구분 지원)
       if (target.studyType === '수업' && target.courseId && target.lessonId) {
@@ -328,36 +253,7 @@ export default function App() {
         });
       }
 
-      // 2) [수업] 할 일 -> 입력된 강의시간(분)만큼 수업시간(studySessions) 자동 반영/취소
-      if (target.studyType === '수업') {
-        const mins = Math.max(0, Math.floor(Number(target.lectureMinutes) || 0));
-        if (nextCompleted && mins > 0) {
-          const newSessId = uid('sess');
-          nextCreatedSessionId = newSessId;
-          nextStudySessions = [
-            {
-              id: newSessId,
-              date: target.date || today,
-              subjectId: target.subjectId,
-              taskId: target.id,
-              title: target.title,
-              studyType: '수업',
-              durationSec: mins * 60,
-              source: 'lecture_task',
-              startedAt: '',
-              endedAt: '',
-              memo: '수업 할 일 완료 반영',
-            },
-            ...prev.studySessions,
-          ];
-        } else if (!nextCompleted && target.createdSessionId) {
-          const removeSessId = target.createdSessionId;
-          nextCreatedSessionId = '';
-          nextStudySessions = prev.studySessions.filter((s) => s.id !== removeSessId);
-        }
-      }
-
-      // 3) [본교재 복습] 할 일 -> 본교재 해당 차시 회독 체크박스 동기화
+      // 2) [본교재 복습] 할 일 -> 본교재 해당 차시 회독 체크박스 동기화
       if (target.textbookId && target.lessonId && target.reviewRoundIndex >= 0) {
         nextTextbooks = prev.textbooks.map((tb) => {
           if (tb.id !== target.textbookId) return tb;
@@ -380,7 +276,7 @@ export default function App() {
         });
       }
 
-      // 4) [부교재 목차] 할 일 -> 부교재 해당 단계 체크리스트 동기화
+      // 3) [부교재 목차] 할 일 -> 부교재 해당 단계 체크리스트 동기화
       if (target.textbookId && target.checklistItemId) {
         const stageKey = target.studyType === '복습' ? 'review' : 'solve';
         nextTextbooks = prev.textbooks.map((tb) => {
@@ -408,7 +304,7 @@ export default function App() {
         });
       }
 
-      // 5) [부교재 구간] 할 일 -> 부교재 구간 기록 추가/취소 동기화
+      // 4) [부교재 구간] 할 일 -> 부교재 구간 기록 추가/취소 동기화
       if (
         target.textbookId &&
         !target.checklistItemId &&
@@ -471,7 +367,6 @@ export default function App() {
               completed: nextCompleted,
               completedAt: nextCompleted ? today : '',
               createdRangeLogId: nextCreatedRangeLogId,
-              createdSessionId: nextCreatedSessionId,
             }
           : t
       );
@@ -481,24 +376,15 @@ export default function App() {
         courses: nextCourses,
         textbooks: nextTextbooks,
         studyTasks: nextTasks,
-        studySessions: nextStudySessions,
       };
     });
   };
 
   const handleDeleteTask = (taskId) => {
-    setState((prev) => {
-      const target = prev.studyTasks.find((t) => t.id === taskId);
-      const nextSessions = target?.createdSessionId
-        ? prev.studySessions.filter((s) => s.id !== target.createdSessionId)
-        : prev.studySessions;
-
-      return {
-        ...prev,
-        studyTasks: prev.studyTasks.filter((t) => t.id !== taskId),
-        studySessions: nextSessions,
-      };
-    });
+    setState((prev) => ({
+      ...prev,
+      studyTasks: prev.studyTasks.filter((t) => t.id !== taskId),
+    }));
   };
 
   const handleSaveLessonRange = (courseId, lessonId, rangeText, track = 'shared') => {
@@ -568,7 +454,6 @@ export default function App() {
         completed: false,
         completedAt: '',
         createdRangeLogId: '',
-        createdSessionId: '',
       }));
 
       return {
@@ -871,7 +756,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-black flex flex-col md:flex-row">
-      {/* PC 좌측 사이드바 */}
+      {/* PC 좌측 사이드바 (우측 상단 접기/펼치기 버튼 포함) */}
       <aside
         className={`hidden md:flex md:flex-col md:shrink-0 bg-white border-r border-slate-300 sticky top-0 h-screen transition-all duration-200 ${
           sidebarCollapsed ? 'md:w-16' : 'md:w-56'
@@ -1017,7 +902,6 @@ export default function App() {
                   onAddTask={handleAddTask}
                   onToggleTask={handleToggleTask}
                   onDeleteTask={handleDeleteTask}
-                  onUpdateTaskLectureMinutes={handleUpdateTaskLectureMinutes}
                   onSaveLessonRange={handleSaveLessonRange}
                   onImportYesterdayTasks={handleImportYesterdayTasks}
                   onRequestStartTimer={handleRequestStartTimer}

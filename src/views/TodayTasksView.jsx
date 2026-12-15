@@ -27,6 +27,31 @@ import {
   getDateMaxNetStudySec,
 } from '../utils/progressEngine';
 
+const SUBJECT_SORT_ORDER = ['sub_math', 'sub_kor', 'sub_eng', 'sub_sci', 'sub_soc'];
+
+function getTaskCategoryRank(task, textbookMap) {
+  // 0: 강좌 수업 진도
+  if (task.studyType === '수업' && task.courseId && task.lessonId && !task.textbookId) {
+    return 0;
+  }
+  // 1: 본교재 복습, 2: 부교재
+  if (task.textbookId) {
+    const tb = textbookMap.get(task.textbookId);
+    if ((tb && tb.role !== 'sub') || (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0)) {
+      return 1;
+    }
+    return 2;
+  }
+  if (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0) {
+    return 1;
+  }
+  if (task.checklistItemId || (task.rangeStart > 0 && task.rangeEnd > 0)) {
+    return 2;
+  }
+  // 3: 자유 입력 (공부 유형이 수업/인강이어도 맨 아래 배치)
+  return 3;
+}
+
 export default function TodayTasksView({
   state,
   activeTimer,
@@ -132,11 +157,29 @@ export default function TodayTasksView({
     }
   }, [currentFormTextbook, tbStage, currentSubChecklist]);
 
-  // 선택한 날짜의 할 일 & 공부 시간 계산
-  const dateTasks = useMemo(
-    () => state.studyTasks.filter((t) => t.date === selectedDate),
-    [state.studyTasks, selectedDate]
+  const textbookMap = useMemo(
+    () => new Map(state.textbooks.map((tb) => [tb.id, tb])),
+    [state.textbooks]
   );
+
+  // 선택한 날짜의 할 일 (수학→국어→영어→통합과학→통합사회, 과목 내 수업→본교재 복습→부교재→자유)
+  const dateTasks = useMemo(() => {
+    const getSubjectRank = (subjectId) => {
+      const fixedIdx = SUBJECT_SORT_ORDER.indexOf(subjectId);
+      if (fixedIdx !== -1) return fixedIdx;
+      const listIdx = state.subjects.findIndex((s) => s.id === subjectId);
+      return SUBJECT_SORT_ORDER.length + (listIdx === -1 ? 999 : listIdx);
+    };
+
+    return state.studyTasks
+      .filter((t) => t.date === selectedDate)
+      .slice()
+      .sort((a, b) => {
+        const subDiff = getSubjectRank(a.subjectId) - getSubjectRank(b.subjectId);
+        if (subDiff !== 0) return subDiff;
+        return getTaskCategoryRank(a, textbookMap) - getTaskCategoryRank(b, textbookMap);
+      });
+  }, [state.studyTasks, state.subjects, selectedDate, textbookMap]);
 
   const visibleTasks = useMemo(() => {
     if (subjectFilter === 'all') return dateTasks;
@@ -149,12 +192,15 @@ export default function TodayTasksView({
   // 실제 공부시간 3분할 계산: 수업시간 / 순공시간(최대순공시간 대비 %) / 총 공부시간
   const dateStudyBreakdown = useMemo(() => {
     const sessions = state.studySessions.filter((s) => s.date === selectedDate);
+    const taskMap = new Map(state.studyTasks.map((t) => [t.id, t]));
     let classSec = 0;
     let netSec = 0;
 
     for (const s of sessions) {
       const dur = Number(s.durationSec) || 0;
-      if (s.studyType === '수업' || s.studyType === '인강') {
+      const effectiveType =
+        s.studyType || (s.taskId ? taskMap.get(s.taskId)?.studyType : '') || '';
+      if (effectiveType === '수업' || effectiveType === '인강') {
         classSec += dur;
       } else {
         netSec += dur;

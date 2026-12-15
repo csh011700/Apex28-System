@@ -14,8 +14,10 @@ import {
 import {
   STORAGE_KEY,
   TIMER_KEY,
+  FIXED_EVENT_COLORS,
   getKstToday,
   getKstTimeNow,
+  addDaysKst,
   getDefaultReviewRounds,
   uid,
 } from './utils/constants';
@@ -153,14 +155,147 @@ export default function App() {
     });
   };
 
-  const handleAddRecurringClass = (rcPayload) => {
-    setState((prev) => ({
-      ...prev,
-      recurringClasses: [
-        ...(prev.recurringClasses || []),
-        { id: uid('rc'), ...rcPayload },
-      ],
-    }));
+  const handleAddRecurringItems = (rcPayloads) => {
+    const items = (Array.isArray(rcPayloads) ? rcPayloads : [rcPayloads])
+      .filter(Boolean)
+      .map((rc) => ({
+        id: rc.id || uid('rc'),
+        ...rc,
+      }));
+    if (items.length === 0) return;
+
+    setState((prev) => {
+      const nextRecurring = [...(prev.recurringClasses || []), ...items];
+      const prevWeeks = prev.weeklyTimetables || {};
+      const nextWeeks = { ...prevWeeks };
+
+      for (const [weekKey, weekData] of Object.entries(prevWeeks)) {
+        if (!weekData || !Array.isArray(weekData.blocks)) continue;
+        const addedBlocks = [];
+        for (const rc of items) {
+          const dayDate = addDaysKst(weekKey, rc.dayOfWeek);
+          if (rc.startDate && dayDate < rc.startDate) continue;
+          if (rc.endDate && dayDate > rc.endDate) continue;
+          const alreadyExists = weekData.blocks.some(
+            (b) => b.recurringId && b.recurringId === rc.id
+          );
+          if (alreadyExists) continue;
+
+          const blockType = rc.type || 'class';
+          addedBlocks.push({
+            id: `auto_${rc.id}_${weekKey}`,
+            dayOfWeek: rc.dayOfWeek,
+            startMin: rc.startMin,
+            endMin: rc.endMin,
+            type: blockType,
+            title: rc.title,
+            subjectId: blockType === 'class' ? rc.subjectId || '' : '',
+            color:
+              blockType === 'fixed' || blockType === 'school'
+                ? rc.color || ''
+                : '',
+            recurringId: rc.id,
+          });
+        }
+        if (addedBlocks.length > 0) {
+          nextWeeks[weekKey] = {
+            ...weekData,
+            blocks: [...weekData.blocks, ...addedBlocks],
+          };
+        }
+      }
+
+      return {
+        ...prev,
+        recurringClasses: nextRecurring,
+        weeklyTimetables: nextWeeks,
+      };
+    });
+  };
+
+  const handleCancelRecurringFromWeek = (
+    recurringId,
+    weekStartMonday,
+    dayOfWeek,
+    blockId = ''
+  ) => {
+    if (!recurringId) return;
+    const targetDate = addDaysKst(weekStartMonday, Number(dayOfWeek) || 0);
+    const cutoffEndDate = addDaysKst(targetDate, -1);
+
+    setState((prev) => {
+      const nextRecurring = (prev.recurringClasses || [])
+        .map((rc) => {
+          if (rc.id !== recurringId) return rc;
+          if (rc.startDate && rc.startDate > cutoffEndDate) {
+            return null;
+          }
+          const nextEnd =
+            rc.endDate && rc.endDate < cutoffEndDate ? rc.endDate : cutoffEndDate;
+          return { ...rc, endDate: nextEnd };
+        })
+        .filter(Boolean);
+
+      const prevWeeks = prev.weeklyTimetables || {};
+      const nextWeeks = {};
+      for (const [weekKey, weekData] of Object.entries(prevWeeks)) {
+        if (!weekData || !Array.isArray(weekData.blocks)) {
+          nextWeeks[weekKey] = weekData;
+          continue;
+        }
+        if (weekKey >= weekStartMonday) {
+          nextWeeks[weekKey] = {
+            ...weekData,
+            blocks: weekData.blocks.filter(
+              (b) =>
+                b.recurringId !== recurringId &&
+                !(weekKey === weekStartMonday && blockId && b.id === blockId)
+            ),
+          };
+        } else {
+          nextWeeks[weekKey] = weekData;
+        }
+      }
+
+      return {
+        ...prev,
+        recurringClasses: nextRecurring,
+        weeklyTimetables: nextWeeks,
+      };
+    });
+  };
+
+  const handleAddFavoriteEventColor = (hex) => {
+    const normalized = String(hex || '').trim().toLowerCase();
+    if (!normalized) return;
+    setState((prev) => {
+      const current = Array.isArray(prev.favoriteEventColors)
+        ? prev.favoriteEventColors
+        : [...FIXED_EVENT_COLORS];
+      if (current.some((c) => String(c).toLowerCase() === normalized)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        favoriteEventColors: [...current, normalized],
+      };
+    });
+  };
+
+  const handleRemoveFavoriteEventColor = (hex) => {
+    const normalized = String(hex || '').trim().toLowerCase();
+    if (!normalized) return;
+    setState((prev) => {
+      const current = Array.isArray(prev.favoriteEventColors)
+        ? prev.favoriteEventColors
+        : [...FIXED_EVENT_COLORS];
+      return {
+        ...prev,
+        favoriteEventColors: current.filter(
+          (c) => String(c).toLowerCase() !== normalized
+        ),
+      };
+    });
   };
 
   const handleAddRoadmapEvent = (evPayload) => {
@@ -913,7 +1048,10 @@ export default function App() {
                   state={state}
                   onUpdateWeekTimetable={handleUpdateWeekTimetable}
                   onResetWeekTimetable={handleResetWeekTimetable}
-                  onAddRecurringClass={handleAddRecurringClass}
+                  onAddRecurringItems={handleAddRecurringItems}
+                  onCancelRecurringFromWeek={handleCancelRecurringFromWeek}
+                  onAddFavoriteEventColor={handleAddFavoriteEventColor}
+                  onRemoveFavoriteEventColor={handleRemoveFavoriteEventColor}
                 />
               )}
 

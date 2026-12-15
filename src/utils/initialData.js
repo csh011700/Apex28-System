@@ -1,6 +1,7 @@
 import {
   STORAGE_KEY,
   TIMER_KEY,
+  FIXED_EVENT_COLORS,
   getDefaultReviewRounds,
 } from './constants';
 import {
@@ -20,6 +21,7 @@ export const DEFAULT_SUBJECTS = [
 export const DEFAULT_RECURRING_CLASSES = [
   {
     id: 'rc_ldj_s1_main',
+    type: 'class',
     subjectId: 'sub_math',
     courseId: 'crs_ldj_s1',
     title: '이동준 시즌1 (대수·미적분Ⅰ)',
@@ -31,6 +33,7 @@ export const DEFAULT_RECURRING_CLASSES = [
   },
   {
     id: 'rc_ldj_s1_prob',
+    type: 'class',
     subjectId: 'sub_math',
     courseId: 'crs_ldj_s1',
     title: '이동준 시즌1 (확통)',
@@ -42,6 +45,7 @@ export const DEFAULT_RECURRING_CLASSES = [
   },
   {
     id: 'rc_kdw_il',
+    type: 'class',
     subjectId: 'sub_kor',
     courseId: 'crs_kdw_il',
     title: '김동욱 일 클래스',
@@ -53,6 +57,7 @@ export const DEFAULT_RECURRING_CLASSES = [
   },
   {
     id: 'rc_ydy_1',
+    type: 'class',
     subjectId: 'sub_sci',
     courseId: 'crs_ydy_1',
     title: '윤도영 1단계 개념반',
@@ -64,6 +69,7 @@ export const DEFAULT_RECURRING_CLASSES = [
   },
   {
     id: 'rc_kdh_s1',
+    type: 'class',
     subjectId: 'sub_eng',
     courseId: 'crs_kdh_s1',
     title: '김동하 시즌1',
@@ -629,6 +635,7 @@ export function createInitialState() {
     recurringClasses: DEFAULT_RECURRING_CLASSES,
     weeklyTimetables: {},
     roadmapEvents: DEFAULT_ROADMAP_EVENTS,
+    favoriteEventColors: [...FIXED_EVENT_COLORS],
   };
 }
 
@@ -849,10 +856,9 @@ export function migrateState(raw) {
     textbooks: Array.isArray(raw.textbooks) ? raw.textbooks : [],
     studyTasks: Array.isArray(raw.studyTasks) ? raw.studyTasks : [],
     studySessions: Array.isArray(raw.studySessions) ? raw.studySessions : [],
-    recurringClasses:
-      Array.isArray(raw.recurringClasses) && raw.recurringClasses.length > 0
-        ? raw.recurringClasses
-        : DEFAULT_RECURRING_CLASSES,
+    recurringClasses: Array.isArray(raw.recurringClasses)
+      ? raw.recurringClasses
+      : DEFAULT_RECURRING_CLASSES,
     weeklyTimetables:
       raw.weeklyTimetables && typeof raw.weeklyTimetables === 'object'
         ? raw.weeklyTimetables
@@ -861,6 +867,9 @@ export function migrateState(raw) {
       Array.isArray(raw.roadmapEvents) && raw.roadmapEvents.length > 0
         ? raw.roadmapEvents
         : DEFAULT_ROADMAP_EVENTS,
+    favoriteEventColors: Array.isArray(raw.favoriteEventColors)
+      ? raw.favoriteEventColors
+      : [...FIXED_EVENT_COLORS],
   };
 }
 

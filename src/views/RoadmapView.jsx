@@ -1,717 +1,986 @@
 import React, { useState, useMemo } from 'react';
 import {
+  Calendar,
   Plus,
   Trash2,
-  X,
-  Calendar,
   Flag,
+  GraduationCap,
+  X,
 } from 'lucide-react';
-import {
-  ROADMAP_START_DATE,
-  ROADMAP_END_DATE,
-  ROADMAP_MONTHS,
-  FIXED_EVENT_COLORS,
-  getKstToday,
-  diffDays,
-} from '../utils/constants';
+import { getKstToday } from '../utils/constants';
 import { getCourseDisplayLabel } from '../utils/progressEngine';
 
-const TOTAL_ROADMAP_DAYS = diffDays(ROADMAP_START_DATE, ROADMAP_END_DATE) + 1;
+const EVENT_PRESET_COLORS = [
+  '#e11d48',
+  '#2563eb',
+  '#7c3aed',
+  '#059669',
+  '#d97706',
+  '#475569',
+];
 
-function daysInMonth(year, month) {
-  return new Date(Date.UTC(year, month, 0)).getUTCDate();
+const EVENT_TYPE_OPTIONS = [
+  { key: 'exam', label: '내신 시험' },
+  { key: 'mock', label: '모의고사' },
+  { key: 'milestone', label: '주요 일정' },
+];
+
+function parseYmdUtcMs(ymd) {
+  if (!ymd || typeof ymd !== 'string') return NaN;
+  const parts = ymd.split('-').map(Number);
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return NaN;
+  return Date.UTC(parts[0], parts[1] - 1, parts[2]);
 }
 
-function hexToRgba(hex, alpha) {
-  const clean = (hex || '#ef4444').replace('#', '');
-  if (clean.length !== 6) return `rgba(239, 68, 68, ${alpha})`;
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+function formatShortRange(startYmd, endYmd) {
+  const fmt = (s) => {
+    if (!s || typeof s !== 'string') return '';
+    const p = s.split('-');
+    if (p.length !== 3) return s;
+    return `${Number(p[1])}.${Number(p[2])}`;
+  };
+  const a = fmt(startYmd);
+  const b = fmt(endYmd || startYmd);
+  if (!a) return '';
+  return a === b ? a : `${a}~${b}`;
 }
 
-function dateToPct(dateStr) {
-  const offset = diffDays(ROADMAP_START_DATE, dateStr);
-  return Math.max(0, Math.min(100, (offset / TOTAL_ROADMAP_DAYS) * 100));
+function formatFullRange(startYmd, endYmd) {
+  const fmt = (s) => (s ? s.replace(/-/g, '.') : '');
+  const a = fmt(startYmd);
+  const b = fmt(endYmd || startYmd);
+  if (!a) return '';
+  return a === b ? a : `${a} ~ ${b}`;
 }
 
-function packLanes(items) {
-  const sorted = [...items].sort((a, b) => a.startDate.localeCompare(b.startDate));
-  const lanes = [];
+function diffDaysInclusive(startYmd, endYmd) {
+  const s = parseYmdUtcMs(startYmd);
+  const e = parseYmdUtcMs(endYmd || startYmd);
+  if (!Number.isFinite(s) || !Number.isFinite(e)) return 1;
+  return Math.max(1, Math.round((e - s) / 86400000) + 1);
+}
 
-  for (const item of sorted) {
-    let placed = false;
-    for (const lane of lanes) {
-      const last = lane[lane.length - 1];
-      if (item.startDate > last.endDate) {
-        lane.push(item);
-        placed = true;
-        break;
-      }
-    }
-    if (!placed) lanes.push([item]);
+function calcDdayLabel(targetYmd, todayYmd) {
+  const t = parseYmdUtcMs(targetYmd);
+  const n = parseYmdUtcMs(todayYmd);
+  if (!Number.isFinite(t) || !Number.isFinite(n)) return '';
+  const diff = Math.round((t - n) / 86400000);
+  if (diff === 0) return 'D-DAY';
+  if (diff > 0) return `D-${diff}`;
+  return `D+${Math.abs(diff)}`;
+}
+
+function hexToPastelStyle(hex) {
+  const cleaned = String(hex || '#64748b').replace('#', '').trim();
+  if (cleaned.length !== 6) {
+    return {
+      backgroundColor: '#f1f5f9',
+      borderColor: '#94a3b8',
+      color: '#000000',
+    };
   }
-  return lanes;
+  const r = parseInt(cleaned.slice(0, 2), 16);
+  const g = parseInt(cleaned.slice(2, 4), 16);
+  const b = parseInt(cleaned.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+    return {
+      backgroundColor: '#f1f5f9',
+      borderColor: '#94a3b8',
+      color: '#000000',
+    };
+  }
+  const mixBg = (c) => Math.round(255 * 0.87 + c * 0.13);
+  const mixBorder = (c) => Math.round(255 * 0.42 + c * 0.58);
+  return {
+    backgroundColor: `rgb(${mixBg(r)}, ${mixBg(g)}, ${mixBg(b)})`,
+    borderColor: `rgb(${mixBorder(r)}, ${mixBorder(g)}, ${mixBorder(b)})`,
+    color: '#000000',
+  };
 }
 
-const EVENT_TYPE_META = {
-  csat: { label: '수능', defaultColor: '#ef4444', isRange: false },
-  mock: { label: '모의고사', defaultColor: '#ef4444', isRange: false },
-  school_exam: { label: '내신대비', defaultColor: '#f59e0b', isRange: true },
-};
+function getEventTypeBadge(type) {
+  if (type === 'csat') return '수능';
+  if (type === 'exam') return '내신 시험';
+  if (type === 'mock') return '모의고사';
+  return '주요 일정';
+}
+
+// 강좌 블록 가로 레인 배정 (겹침 방지)
+function assignHorizontalLanes(items) {
+  const sorted = [...items].sort(
+    (a, b) => a.startMs - b.startMs || a.endMs - b.endMs
+  );
+  const laneEnds = [];
+  const placed = sorted.map((item) => {
+    let laneIdx = laneEnds.findIndex((endMs) => endMs < item.startMs);
+    if (laneIdx === -1) {
+      laneIdx = laneEnds.length;
+      laneEnds.push(item.endMs);
+    } else {
+      laneEnds[laneIdx] = item.endMs;
+    }
+    return { ...item, laneIdx };
+  });
+  return {
+    items: placed,
+    laneCount: Math.max(1, laneEnds.length),
+  };
+}
+
+// 하단 시험 블록 가로 레인 배정 (글자 길이에 따른 실제 점유 폭 기준 겹침 방지)
+function assignExamChipLanes(items) {
+  const sorted = [...items].sort((a, b) => a.centerPct - b.centerPct);
+  const laneRightEdges = [];
+  const placed = sorted.map((item) => {
+    let laneIdx = laneRightEdges.findIndex(
+      (rightPct) => rightPct + 1.0 <= item.spanStartPct
+    );
+    if (laneIdx === -1) {
+      laneIdx = laneRightEdges.length;
+      laneRightEdges.push(item.spanEndPct);
+    } else {
+      laneRightEdges[laneIdx] = item.spanEndPct;
+    }
+    return { ...item, laneIdx };
+  });
+  return {
+    items: placed,
+    laneCount: Math.max(1, laneRightEdges.length),
+  };
+}
 
 export default function RoadmapView({
   state,
-  onUpdateCourse,
   onAddRoadmapEvent,
   onDeleteRoadmapEvent,
 }) {
   const today = getKstToday();
-  const [showEventModal, setShowEventModal] = useState(false);
-  const [editorSubjectId, setEditorSubjectId] = useState(
-    () => state.subjects[0]?.id || 'sub_math'
-  );
 
-  const [eventForm, setEventForm] = useState({
-    type: 'mock', // 'csat' | 'mock' | 'school_exam'
-    title: '',
-    date: '2027-03-25',
-    startDate: '2027-04-05',
-    endDate: '2027-04-30',
-    color: '#ef4444',
-  });
+  // 시험 · 주요 일정 등록 모달 상태
+  const [showAddEventModal, setShowAddEventModal] = useState(false);
+  const [evType, setEvType] = useState('exam');
+  const [evTitle, setEvTitle] = useState('');
+  const [evStartDate, setEvStartDate] = useState('');
+  const [evEndDate, setEvEndDate] = useState('');
+  const [evColor, setEvColor] = useState(EVENT_PRESET_COLORS[0]);
 
-  const monthSegments = useMemo(() => {
-    return ROADMAP_MONTHS.map((m) => {
-      const days = daysInMonth(m.year, m.month);
-      return {
-        ...m,
-        days,
-        widthPct: (days / TOTAL_ROADMAP_DAYS) * 100,
-      };
-    });
-  }, []);
+  // 블록 클릭 상세 팝업
+  const [inspectItem, setInspectItem] = useState(null);
 
-  const instMap = useMemo(
-    () => new Map(state.instructors.map((i) => [i.id, i.name])),
-    [state.instructors]
-  );
+  // 등록된 로드맵 일정 전체 날짜순(오름차순) 배열
+  const sortedRoadmapEvents = useMemo(() => {
+    return (state.roadmapEvents || [])
+      .slice()
+      .sort((a, b) => {
+        const aStart = a.startDate || a.date || '9999-12-31';
+        const bStart = b.startDate || b.date || '9999-12-31';
+        if (aStart !== bStart) return aStart.localeCompare(bStart);
+        const aEnd = a.endDate || aStart;
+        const bEnd = b.endDate || bStart;
+        return aEnd.localeCompare(bEnd);
+      });
+  }, [state.roadmapEvents]);
 
-  const confirmedBySubject = useMemo(() => {
-    const map = {};
-    for (const sub of state.subjects) {
-      const confirmed = state.courses.filter(
-        (c) =>
-          c.subjectId === sub.id &&
-          c.isPeriodConfirmed &&
-          c.startDate &&
-          c.endDate &&
-          c.endDate >= ROADMAP_START_DATE &&
-          c.startDate <= ROADMAP_END_DATE
-      );
-      map[sub.id] = packLanes(confirmed);
-    }
-    return map;
-  }, [state.subjects, state.courses]);
-
-  const roadmapEvents = Array.isArray(state.roadmapEvents) ? state.roadmapEvents : [];
-  const lineEvents = roadmapEvents.filter((ev) => ev.type !== 'school_exam');
-  const rangeEvents = roadmapEvents.filter((ev) => ev.type === 'school_exam');
-
-  const todayInRange = today >= ROADMAP_START_DATE && today <= ROADMAP_END_DATE;
-  const todayPct = todayInRange ? dateToPct(today) : -1;
-
-  const editorCourses = useMemo(
+  // 수능 D-Day 정보
+  const csatEvent = useMemo(
     () =>
-      state.courses
-        .filter((c) => c.subjectId === editorSubjectId)
-        .sort((a, b) => {
-          if (a.instructorId !== b.instructorId) {
-            return a.instructorId.localeCompare(b.instructorId);
-          }
-          return (a.order || 0) - (b.order || 0);
-        }),
-    [state.courses, editorSubjectId]
+      sortedRoadmapEvents.find((e) => e.type === 'csat') || {
+        title: '2028 수능',
+        date: '2027-11-18',
+        startDate: '2027-11-18',
+        endDate: '2027-11-18',
+      },
+    [sortedRoadmapEvents]
   );
 
-  const handleOpenEventModal = () => {
-    setEventForm({
-      type: 'mock',
-      title: '',
-      date: '2027-03-25',
-      startDate: '2027-04-05',
-      endDate: '2027-04-30',
-      color: '#ef4444',
-    });
-    setShowEventModal(true);
-  };
-
-  const handleSelectEventType = (nextType) => {
-    const meta = EVENT_TYPE_META[nextType];
-    setEventForm((f) => ({
-      ...f,
-      type: nextType,
-      color: meta.defaultColor,
-    }));
-  };
-
-  const handleSubmitEvent = (e) => {
-    e.preventDefault();
-    const meta = EVENT_TYPE_META[eventForm.type];
-    const finalTitle = eventForm.title.trim() || meta.label;
-
-    if (meta.isRange) {
-      if (!eventForm.startDate || !eventForm.endDate) return;
-      const s = eventForm.startDate <= eventForm.endDate ? eventForm.startDate : eventForm.endDate;
-      const en = eventForm.startDate <= eventForm.endDate ? eventForm.endDate : eventForm.startDate;
-      onAddRoadmapEvent({
-        type: 'school_exam',
-        title: finalTitle,
-        date: s,
-        startDate: s,
-        endDate: en,
-        color: eventForm.color || meta.defaultColor,
+  // 강좌 관리에서 수강 기간(startDate & endDate)이 입력된 강좌만 자동 동기화 (미입력 강좌 숨김)
+  const confirmedCourses = useMemo(() => {
+    return (state.courses || [])
+      .filter((c) => {
+        if (!c.startDate || !c.endDate) return false;
+        const s = parseYmdUtcMs(c.startDate);
+        const e = parseYmdUtcMs(c.endDate);
+        return Number.isFinite(s) && Number.isFinite(e) && e >= s;
+      })
+      .slice()
+      .sort((a, b) => {
+        if (a.startDate !== b.startDate) {
+          return a.startDate.localeCompare(b.startDate);
+        }
+        return (a.order || 0) - (b.order || 0);
       });
-    } else {
-      if (!eventForm.date) return;
-      onAddRoadmapEvent({
-        type: eventForm.type,
-        title: finalTitle,
-        date: eventForm.date,
-        startDate: eventForm.date,
-        endDate: eventForm.date,
-        color: eventForm.color || meta.defaultColor,
-      });
+  }, [state.courses]);
+
+  // 전체 타임라인 시작/종료 범위 계산 (기본: 2026-12-01 ~ 2027-11-30)
+  const timelineBounds = useMemo(() => {
+    let minMs = Date.UTC(2026, 11, 1); // 2026-12-01
+    let maxMs = Date.UTC(2027, 10, 30); // 2027-11-30
+
+    for (const c of confirmedCourses) {
+      const s = parseYmdUtcMs(c.startDate);
+      const e = parseYmdUtcMs(c.endDate);
+      if (Number.isFinite(s) && s < minMs) minMs = s;
+      if (Number.isFinite(e) && e > maxMs) maxMs = e;
     }
-    setShowEventModal(false);
+
+    for (const ev of sortedRoadmapEvents) {
+      const s = parseYmdUtcMs(ev.startDate || ev.date);
+      const e = parseYmdUtcMs(ev.endDate || ev.startDate || ev.date);
+      if (Number.isFinite(s) && s < minMs) minMs = s;
+      if (Number.isFinite(e) && e > maxMs) maxMs = e;
+    }
+
+    const startD = new Date(minMs);
+    const alignedStartMs = Date.UTC(
+      startD.getUTCFullYear(),
+      startD.getUTCMonth(),
+      1
+    );
+
+    const endD = new Date(maxMs);
+    const alignedEndMs = Date.UTC(
+      endD.getUTCFullYear(),
+      endD.getUTCMonth() + 1,
+      0
+    );
+
+    const months = [];
+    let curY = new Date(alignedStartMs).getUTCFullYear();
+    let curM = new Date(alignedStartMs).getUTCMonth();
+    const endY = new Date(alignedEndMs).getUTCFullYear();
+    const endM = new Date(alignedEndMs).getUTCMonth();
+
+    while (curY < endY || (curY === endY && curM <= endM)) {
+      const mStart = Date.UTC(curY, curM, 1);
+      const mEnd = Date.UTC(curY, curM + 1, 0);
+      months.push({
+        key: `${curY}-${String(curM + 1).padStart(2, '0')}`,
+        label: `${curM + 1}월`,
+        startMs: mStart,
+        endMs: mEnd,
+      });
+      curM += 1;
+      if (curM > 11) {
+        curM = 0;
+        curY += 1;
+      }
+    }
+
+    const totalMs = Math.max(86400000, alignedEndMs - alignedStartMs + 86400000);
+    return {
+      startMs: alignedStartMs,
+      endMs: alignedEndMs,
+      totalMs,
+      months,
+    };
+  }, [confirmedCourses, sortedRoadmapEvents]);
+
+  const getPositionStyle = (startYmd, endYmd) => {
+    const s = parseYmdUtcMs(startYmd);
+    const e = parseYmdUtcMs(endYmd || startYmd);
+    const clampedStart = Math.max(timelineBounds.startMs, s);
+    const clampedEnd = Math.min(timelineBounds.endMs, Math.max(s, e));
+
+    const leftPct =
+      ((clampedStart - timelineBounds.startMs) / timelineBounds.totalMs) * 100;
+    const rawWidthPct =
+      ((clampedEnd - clampedStart + 86400000) / timelineBounds.totalMs) * 100;
+
+    return {
+      left: `${Math.max(0, Math.min(98.5, leftPct))}%`,
+      width: `${Math.max(0.4, Math.min(100 - leftPct, rawWidthPct))}%`,
+      minWidth: '22px',
+    };
   };
+
+  // 오늘 기준 세로선 위치
+  const todayLineLeftPct = useMemo(() => {
+    const nowMs = parseYmdUtcMs(today);
+    if (
+      !Number.isFinite(nowMs) ||
+      nowMs < timelineBounds.startMs ||
+      nowMs > timelineBounds.endMs
+    ) {
+      return null;
+    }
+    return ((nowMs - timelineBounds.startMs) / timelineBounds.totalMs) * 100;
+  }, [today, timelineBounds]);
+
+  // 표 바로 아래 시험·일정 블록 및 수직 점선 좌표 계산
+  const examMarkerLayout = useMemo(() => {
+    const mapped = sortedRoadmapEvents
+      .map((ev) => {
+        const sStr = ev.startDate || ev.date;
+        const eStr = ev.endDate || sStr;
+        const sMs = parseYmdUtcMs(sStr);
+        const eMs = parseYmdUtcMs(eStr);
+        if (!Number.isFinite(sMs)) return null;
+
+        const clampedStart = Math.max(timelineBounds.startMs, sMs);
+        const clampedEnd = Math.min(
+          timelineBounds.endMs,
+          Math.max(sMs, Number.isFinite(eMs) ? eMs : sMs)
+        );
+        const midMs = (clampedStart + clampedEnd + 86400000) / 2;
+        const rawCenterPct =
+          ((midMs - timelineBounds.startMs) / timelineBounds.totalMs) * 100;
+        const centerPct = Math.max(0.5, Math.min(99.5, rawCenterPct));
+
+        const shortDateText = formatShortRange(sStr, eStr);
+        // 글자 길이에 비례한 예상 가로 점유율(%) 계산 (표 트랙 기준 약 710px 환산)
+        const titleChars = [...String(ev.title || '')].reduce(
+          (acc, ch) => acc + (ch.charCodeAt(0) > 127 ? 10.5 : 6.2),
+          0
+        );
+        const dateChars = shortDateText.length * 5.6;
+        const estPx = Math.max(64, Math.max(titleChars, dateChars) + 20);
+        const estPct = Math.min(45, (estPx / 710) * 100);
+
+        let alignMode = 'center';
+        let spanStartPct = centerPct - estPct / 2;
+        let spanEndPct = centerPct + estPct / 2;
+
+        if (spanStartPct < 0.3) {
+          alignMode = 'left';
+          spanStartPct = 0.3;
+          spanEndPct = 0.3 + estPct;
+        } else if (spanEndPct > 99.7) {
+          alignMode = 'right';
+          spanEndPct = 99.7;
+          spanStartPct = 99.7 - estPct;
+        }
+
+        return {
+          ...ev,
+          startStr: sStr,
+          endStr: eStr,
+          shortDateText,
+          durationDays: diffDaysInclusive(sStr, eStr),
+          centerPct,
+          alignMode,
+          spanStartPct,
+          spanEndPct,
+        };
+      })
+      .filter(Boolean);
+
+    return assignExamChipLanes(mapped);
+  }, [sortedRoadmapEvents, timelineBounds]);
+
+  // 과목별 강좌 타임라인 레인 계산
+  const subjectRows = useMemo(() => {
+    const instMap = new Map(
+      (state.instructors || []).map((i) => [i.id, i.name])
+    );
+
+    return (state.subjects || [])
+      .map((sub) => {
+        const subCourses = confirmedCourses
+          .filter((c) => c.subjectId === sub.id)
+          .map((c) => {
+            const instName = instMap.get(c.instructorId);
+            const label = instName
+              ? `${instName} · ${getCourseDisplayLabel(c)}`
+              : getCourseDisplayLabel(c);
+            return {
+              id: c.id,
+              title: label,
+              subjectName: sub.name,
+              startStr: c.startDate,
+              endStr: c.endDate,
+              startMs: parseYmdUtcMs(c.startDate),
+              endMs: parseYmdUtcMs(c.endDate),
+              durationDays: diffDaysInclusive(c.startDate, c.endDate),
+              color: sub.color || '#2563eb',
+            };
+          });
+
+        const layout = assignHorizontalLanes(subCourses);
+        return {
+          subject: sub,
+          ...layout,
+        };
+      })
+      .filter((row) => row.items.length > 0);
+  }, [state.subjects, state.instructors, confirmedCourses]);
+
+  const openAddEventModal = () => {
+    setEvType('exam');
+    setEvTitle('');
+    setEvStartDate('');
+    setEvEndDate('');
+    setEvColor(EVENT_PRESET_COLORS[0]);
+    setShowAddEventModal(true);
+  };
+
+  const handleCreateRoadmapEvent = (e) => {
+    e.preventDefault();
+    if (!evTitle.trim() || !evStartDate) return;
+    const finalEnd =
+      evEndDate && evEndDate >= evStartDate ? evEndDate : evStartDate;
+
+    onAddRoadmapEvent({
+      type: evType,
+      title: evTitle.trim(),
+      date: evStartDate,
+      startDate: evStartDate,
+      endDate: finalEnd,
+      color: evColor,
+    });
+
+    setShowAddEventModal(false);
+  };
+
+  // 세련된 파스텔 강좌 블록 렌더러
+  const renderCourseBlock = ({
+    key,
+    title,
+    startStr,
+    endStr,
+    durationDays,
+    colorHex,
+    onClick,
+  }) => {
+    const posStyle = getPositionStyle(startStr, endStr);
+    const pastelStyle = hexToPastelStyle(colorHex);
+    const shortDateText = formatShortRange(startStr, endStr);
+    const isNarrowVertical = durationDays < 14;
+
+    return (
+      <button
+        key={key}
+        type="button"
+        onClick={onClick}
+        style={{
+          ...posStyle,
+          ...pastelStyle,
+        }}
+        title={`${title} (${formatFullRange(startStr, endStr)})`}
+        className={`absolute top-1.5 h-[62px] rounded-[4px] border text-black overflow-hidden transition-all hover:brightness-95 shadow-2xs ${
+          isNarrowVertical
+            ? 'px-0.5 py-1 flex items-center justify-center'
+            : 'px-2 py-1.5 flex flex-col justify-center items-start text-left'
+        }`}
+      >
+        {isNarrowVertical ? (
+          <span
+            style={{
+              writingMode: 'vertical-rl',
+              textOrientation: 'upright',
+            }}
+            className="text-[9.5px] font-bold text-black leading-none tracking-tighter max-h-full overflow-hidden whitespace-nowrap"
+          >
+            {title}
+          </span>
+        ) : (
+          <>
+            <span className="w-full text-[10px] font-bold text-black leading-snug truncate">
+              {title}
+            </span>
+            <span className="w-full text-[8.5px] font-mono font-medium text-black/75 leading-tight truncate mt-0.5">
+              {shortDateText}
+            </span>
+          </>
+        )}
+      </button>
+    );
+  };
+
+  const LANE_HEIGHT = 74;
+  const EXAM_STRIP_LANE_HEIGHT = 46;
+  const examStripHeight =
+    examMarkerLayout.items.length > 0
+      ? examMarkerLayout.laneCount * EXAM_STRIP_LANE_HEIGHT + 8
+      : 0;
 
   return (
     <div className="space-y-4 text-black">
-      {/* 상단 헤더 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-bold text-black">1년 로드맵</h1>
-          <p className="text-xs text-black/70 mt-0.5">
-            2026년 12월 ~ 2027년 11월 · 수강 기간이 확정된 강좌만 자동 표시됩니다
-          </p>
+      {/* 상단 D-Day 요약 헤더 */}
+      <div className="rounded-2xl border border-slate-300 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-slate-900 text-white flex items-center justify-center shrink-0">
+            <Flag className="w-4 h-4" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-black text-black">
+                {csatEvent.title || '2028 수능'} 연간 로드맵
+              </h2>
+              <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white font-mono text-[11px] font-bold">
+                {calcDdayLabel(csatEvent.startDate || csatEvent.date, today)}
+              </span>
+            </div>
+            <p className="text-[11px] text-black/65 mt-0.5">
+              강좌 관리에서 수강 기간을 입력한 강좌와 등록된 시험 일정이 자동 동기화됩니다.
+            </p>
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={handleOpenEventModal}
-          className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>시험 일정 추가</span>
-        </button>
+        <div className="flex items-center gap-2 text-xs font-mono font-bold text-black/75">
+          <span>
+            {timelineBounds.months[0]?.label} ~{' '}
+            {timelineBounds.months[timelineBounds.months.length - 1]?.label}
+          </span>
+        </div>
       </div>
 
-      {/* 메인 긴 직사각형 1년 로드맵 */}
-      <section className="rounded-2xl border border-slate-300 bg-white overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
-          <div className="min-w-[880px]">
-            {/* 월별 헤더 */}
-            <div className="flex border-b border-slate-300 bg-slate-50">
-              <div className="w-24 shrink-0 h-10 flex items-center justify-center text-xs font-bold text-black border-r border-slate-300">
-                과목
+      {/* 1년 타임라인 차트 + 표 바로 아래 바싹 붙은 가로 시험 표시 블록 */}
+      <div className="overflow-x-auto pb-1">
+        <div className="min-w-[820px]">
+          {/* 메인 시간표 테이블 (시험일정 칸 제거, 위에는 '7월' 같이 월만 표기) */}
+          <div className="rounded-2xl border border-slate-300 bg-white overflow-hidden">
+            {/* 월 헤더 */}
+            <div className="grid grid-cols-[110px_minmax(0,1fr)] border-b border-slate-300 bg-slate-50">
+              <div className="px-3 py-2.5 text-[11px] font-black text-black border-r border-slate-200 flex items-center">
+                구분
               </div>
-              <div className="flex-1 flex">
-                {monthSegments.map((m) => (
+              <div
+                className="grid"
+                style={{
+                  gridTemplateColumns: `repeat(${timelineBounds.months.length}, minmax(0, 1fr))`,
+                }}
+              >
+                {timelineBounds.months.map((m) => (
                   <div
-                    key={`${m.year}-${m.month}`}
-                    style={{ width: `${m.widthPct}%` }}
-                    className="h-10 flex flex-col items-center justify-center border-r border-slate-200 last:border-r-0"
+                    key={m.key}
+                    className="py-2.5 text-center font-mono text-[11px] font-bold text-black/80 border-r last:border-r-0 border-slate-200"
                   >
-                    <span className="text-xs font-bold text-black">{m.label}</span>
-                    {m.month === 12 || m.month === 1 ? (
-                      <span className="text-[9px] font-mono text-black/60">{m.year}</span>
-                    ) : null}
+                    {m.label}
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* 시험 일정 라벨 상단 트랙 */}
-            {roadmapEvents.length > 0 && (
-              <div className="flex border-b border-slate-200 bg-white">
-                <div className="w-24 shrink-0 py-1.5 flex items-center justify-center text-[10.5px] font-semibold text-black border-r border-slate-300">
-                  시험 일정
-                </div>
-                <div className="flex-1 relative h-8">
-                  {rangeEvents.map((ev) => {
-                    const left = dateToPct(ev.startDate);
-                    const right = dateToPct(ev.endDate);
-                    const width = Math.max(1.2, right - left + (1 / TOTAL_ROADMAP_DAYS) * 100);
-                    return (
-                      <div
-                        key={ev.id}
-                        style={{
-                          left: `${left}%`,
-                          width: `${Math.min(100 - left, width)}%`,
-                          backgroundColor: hexToRgba(ev.color, 0.2),
-                          borderColor: ev.color,
-                        }}
-                        className="absolute top-1 bottom-1 rounded border text-[9.5px] font-bold text-black flex items-center justify-center px-1 truncate"
-                        title={`${ev.title} (${ev.startDate} ~ ${ev.endDate})`}
-                      >
-                        {ev.title}
-                      </div>
-                    );
-                  })}
-
-                  {lineEvents.map((ev) => {
-                    const left = dateToPct(ev.date);
-                    const alignRight = left > 86;
-                    return (
-                      <div
-                        key={ev.id}
-                        style={{ left: `${left}%` }}
-                        className="absolute top-1 bottom-1 pointer-events-none"
-                      >
-                        <span
-                          style={{
-                            borderColor: ev.color,
-                            backgroundColor: '#ffffff',
-                          }}
-                          className={`inline-block whitespace-nowrap px-1.5 py-0.5 rounded border text-[9.5px] font-bold text-black shadow-2xs ${
-                            alignRight ? '-translate-x-full' : '-translate-x-1/2'
-                          }`}
-                        >
-                          {ev.title}
-                        </span>
-                      </div>
-                    );
-                  })}
+            {/* 과목별 강좌 커리큘럼 행 영역 (시험 수직 점선 오버레이 포함) */}
+            <div className="relative">
+              {/* 각 시험 블록 가운데에서 표 전체를 가로질러 위로 올라가는 얇은 점선 */}
+              <div className="grid grid-cols-[110px_minmax(0,1fr)] absolute inset-0 pointer-events-none z-20">
+                <div />
+                <div className="relative h-full">
+                  {examMarkerLayout.items.map((ev) => (
+                    <div
+                      key={`vline_${ev.id}`}
+                      style={{
+                        left: `${ev.centerPct}%`,
+                        borderColor: ev.color || '#64748b',
+                      }}
+                      className="absolute top-0 bottom-0 w-0 border-l border-dotted opacity-70"
+                    />
+                  ))}
                 </div>
               </div>
-            )}
 
-            {/* 5개 과목 행 + 전체 관통 시험 오버레이 */}
-            <div className="relative">
-              {/* 과목별 행 */}
-              {state.subjects.map((sub) => {
-                const lanes = confirmedBySubject[sub.id] || [];
-                const rowMinHeight = Math.max(64, lanes.length * 36 + 20);
-
-                return (
+              {subjectRows.length === 0 ? (
+                <div className="p-8 text-center text-xs text-black/60">
+                  강좌 관리에서 수강 시작일과 종료일을 입력한 강좌가 여기에 자동으로 표시됩니다.
+                </div>
+              ) : (
+                subjectRows.map(({ subject, items, laneCount }) => (
                   <div
-                    key={sub.id}
-                    className="flex border-b border-slate-200 last:border-b-0"
-                    style={{ minHeight: `${rowMinHeight}px` }}
+                    key={subject.id}
+                    className="grid grid-cols-[110px_minmax(0,1fr)] border-b last:border-b-0 border-slate-200"
                   >
-                    {/* 좌측 과목 라벨 */}
-                    <div className="w-24 shrink-0 px-2 py-3 border-r border-slate-300 bg-slate-50/70 flex items-center gap-1.5">
+                    <div className="px-3 py-2.5 border-r border-slate-200 bg-slate-50/30 flex items-center gap-1.5">
                       <span
                         className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: sub.color }}
+                        style={{ backgroundColor: subject.color }}
                       />
-                      <span className="text-xs font-bold text-black truncate">{sub.name}</span>
+                      <span className="text-xs font-black text-black truncate">
+                        {subject.name}
+                      </span>
                     </div>
 
-                    {/* 우측 12개월 타임라인 트랙 */}
-                    <div className="flex-1 relative">
-                      {/* 월별 세로 그리드 선 */}
-                      <div className="absolute inset-0 flex pointer-events-none">
-                        {monthSegments.map((m) => (
+                    <div
+                      className="relative"
+                      style={{ height: `${laneCount * LANE_HEIGHT}px` }}
+                    >
+                      {/* 월 세로 눈금 */}
+                      <div
+                        className="absolute inset-0 grid pointer-events-none"
+                        style={{
+                          gridTemplateColumns: `repeat(${timelineBounds.months.length}, minmax(0, 1fr))`,
+                        }}
+                      >
+                        {timelineBounds.months.map((m) => (
                           <div
-                            key={`${m.year}-${m.month}`}
-                            style={{ width: `${m.widthPct}%` }}
-                            className="h-full border-r border-slate-100 last:border-r-0"
+                            key={m.key}
+                            className="border-r last:border-r-0 border-slate-100 h-full"
                           />
                         ))}
                       </div>
 
-                      {/* 내신대비 기간 연한 색칠 오버레이 */}
-                      {rangeEvents.map((ev) => {
-                        const left = dateToPct(ev.startDate);
-                        const right = dateToPct(ev.endDate);
-                        const width = Math.max(1, right - left + (1 / TOTAL_ROADMAP_DAYS) * 100);
-                        return (
-                          <div
-                            key={ev.id}
-                            style={{
-                              left: `${left}%`,
-                              width: `${Math.min(100 - left, width)}%`,
-                              backgroundColor: hexToRgba(ev.color, 0.14),
-                            }}
-                            className="absolute inset-y-0 pointer-events-none"
-                          />
-                        );
-                      })}
-
-                      {/* 오늘 날짜 얇은 기준선 */}
-                      {todayInRange && (
+                      {/* 오늘 표시선 */}
+                      {todayLineLeftPct !== null && (
                         <div
-                          style={{ left: `${todayPct}%` }}
-                          className="absolute inset-y-0 border-l border-slate-400/70 pointer-events-none z-10"
-                          title={`오늘 (${today})`}
+                          className="absolute top-0 bottom-0 w-px bg-rose-500/70 z-10 pointer-events-none"
+                          style={{ left: `${todayLineLeftPct}%` }}
                         />
                       )}
 
-                      {/* 확정 강좌 막대 */}
-                      <div className="relative z-20 py-2.5 space-y-1.5">
-                        {lanes.length === 0 ? (
-                          <div className="h-9 flex items-center px-3 text-[11px] text-black/40">
-                            확정된 수강 기간 없음
-                          </div>
-                        ) : (
-                          lanes.map((lane, lIdx) => (
-                            <div key={lIdx} className="relative h-8">
-                              {lane.map((crs) => {
-                                const clampedStart =
-                                  crs.startDate < ROADMAP_START_DATE
-                                    ? ROADMAP_START_DATE
-                                    : crs.startDate;
-                                const clampedEnd =
-                                  crs.endDate > ROADMAP_END_DATE
-                                    ? ROADMAP_END_DATE
-                                    : crs.endDate;
-                                const left = dateToPct(clampedStart);
-                                const right = dateToPct(clampedEnd);
-                                const width = Math.max(
-                                  2,
-                                  right - left + (1 / TOTAL_ROADMAP_DAYS) * 100
-                                );
-                                const instName = instMap.get(crs.instructorId) || '';
-                                const label = `${instName ? `${instName} ` : ''}${getCourseDisplayLabel(
-                                  crs
-                                )}`;
-
-                                return (
-                                  <div
-                                    key={crs.id}
-                                    style={{
-                                      left: `${left}%`,
-                                      width: `${Math.min(100 - left, width)}%`,
-                                      backgroundColor: sub.color,
-                                    }}
-                                    className="absolute top-0 bottom-0 rounded-lg px-2 flex items-center justify-between gap-1 text-white shadow-2xs overflow-hidden"
-                                    title={`${label} (${crs.startDate} ~ ${crs.endDate})`}
-                                  >
-                                    <span className="text-[11px] font-bold truncate">{label}</span>
-                                    <span className="text-[9.5px] font-mono text-white/90 shrink-0 hidden sm:inline">
-                                      {crs.startDate.slice(5)}~{crs.endDate.slice(5)}
-                                    </span>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ))
-                        )}
-                      </div>
-
-                      {/* 수능 / 모의고사 얇은 빨간 점선(점점점) */}
-                      {lineEvents.map((ev) => {
-                        const left = dateToPct(ev.date);
-                        return (
-                          <div
-                            key={ev.id}
-                            style={{
-                              left: `${left}%`,
-                              borderLeftColor: ev.color || '#ef4444',
-                            }}
-                            className="absolute inset-y-0 border-l-2 border-dotted pointer-events-none z-30"
-                            title={`${ev.title} (${ev.date})`}
-                          />
-                        );
-                      })}
+                      {/* 강좌 블록들 */}
+                      {items.map((crs) => (
+                        <div
+                          key={crs.id}
+                          className="absolute inset-x-0"
+                          style={{
+                            top: `${crs.laneIdx * LANE_HEIGHT}px`,
+                            height: `${LANE_HEIGHT}px`,
+                          }}
+                        >
+                          {renderCourseBlock({
+                            key: crs.id,
+                            title: crs.title,
+                            startStr: crs.startStr,
+                            endStr: crs.endStr,
+                            durationDays: crs.durationDays,
+                            colorHex: crs.color,
+                            onClick: () =>
+                              setInspectItem({
+                                kind: 'course',
+                                id: crs.id,
+                                badge: crs.subjectName,
+                                title: crs.title,
+                                startStr: crs.startStr,
+                                endStr: crs.endStr,
+                                durationDays: crs.durationDays,
+                                canDelete: false,
+                              }),
+                          })}
+                        </div>
+                      ))}
                     </div>
                   </div>
-                );
-              })}
+                ))
+              )}
             </div>
           </div>
+
+          {/* 표 바로 아래에 바싹 붙은 가로 시험 표시 블록 + 블록 가운데 위로 이어지는 얇은 점선 */}
+          {examMarkerLayout.items.length > 0 && (
+            <div className="grid grid-cols-[110px_minmax(0,1fr)]">
+              <div />
+              <div
+                className="relative"
+                style={{ height: `${examStripHeight}px` }}
+              >
+                {examMarkerLayout.items.map((ev) => {
+                  const pastel = hexToPastelStyle(ev.color || '#e11d48');
+                  const blockTopPx = ev.laneIdx * EXAM_STRIP_LANE_HEIGHT + 7;
+
+                  const horizontalPosStyle =
+                    ev.alignMode === 'left'
+                      ? { left: '2px' }
+                      : ev.alignMode === 'right'
+                      ? { right: '2px' }
+                      : {
+                          left: `${ev.centerPct}%`,
+                          transform: 'translateX(-50%)',
+                        };
+
+                  return (
+                    <React.Fragment key={`exam_marker_${ev.id}`}>
+                      {/* 표 하단에서 시험 블록 가운데 상단까지 연결되는 얇은 점선 */}
+                      <div
+                        style={{
+                          left: `${ev.centerPct}%`,
+                          top: '0px',
+                          height: `${blockTopPx}px`,
+                          borderColor: ev.color || '#64748b',
+                        }}
+                        className="absolute w-0 border-l border-dotted opacity-75 pointer-events-none"
+                      />
+
+                      {/* 가로 시험 블록 (글자 잘리지 않도록 내용 폭에 맞춰 자동 확장) */}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setInspectItem({
+                            kind: 'event',
+                            id: ev.id,
+                            badge: getEventTypeBadge(ev.type),
+                            title: ev.title,
+                            startStr: ev.startStr,
+                            endStr: ev.endStr,
+                            durationDays: ev.durationDays,
+                            canDelete: ev.type !== 'csat',
+                          })
+                        }
+                        style={{
+                          top: `${blockTopPx}px`,
+                          ...horizontalPosStyle,
+                          ...pastel,
+                        }}
+                        title={`${ev.title} (${formatFullRange(ev.startStr, ev.endStr)})`}
+                        className="absolute z-10 w-max rounded-[4px] border px-2 py-1 flex flex-col items-center justify-center text-center text-black whitespace-nowrap hover:brightness-95 transition shadow-2xs"
+                      >
+                        <span className="text-[10px] font-bold text-black leading-tight">
+                          {ev.title}
+                        </span>
+                        <span className="text-[8.5px] font-mono text-black/75 leading-tight mt-0.5">
+                          {ev.shortDateText}
+                        </span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
-      </section>
+      </div>
 
-      {/* 하단 2열: 등록된 시험 일정 & 강좌별 수강 기간 입력/확정 */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        {/* 좌측: 시험 일정 목록 */}
-        <section className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+      {/* 하단 좌측 배치: 위쪽 검정 추가 버튼 + 약간의 여백 + 등록된 시험 · 주요 일정 */}
+      <div className="w-full max-w-xl space-y-2.5">
+        <div>
+          <button
+            type="button"
+            onClick={openAddEventModal}
+            className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-2xs"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>시험 · 주요 일정 추가</span>
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-slate-300 bg-white p-4 space-y-3 text-xs">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5">
-              <Flag className="w-4 h-4 text-black" />
-              <h2 className="text-sm font-bold text-black">등록된 시험 · 내신 일정</h2>
+            <div className="flex items-center gap-1.5 text-sm font-black text-black">
+              <GraduationCap className="w-4 h-4" />
+              <span>등록된 시험 · 주요 일정 ({sortedRoadmapEvents.length})</span>
             </div>
-            <span className="text-xs font-mono text-black/70">{roadmapEvents.length}건</span>
+            <span className="text-[11px] text-black/55">날짜순 정렬</span>
           </div>
 
-          {roadmapEvents.length === 0 ? (
-            <div className="p-4 text-center text-xs text-black/50 border border-dashed border-slate-200 rounded-xl">
+          {sortedRoadmapEvents.length === 0 ? (
+            <div className="p-6 text-center text-black/55 border border-dashed border-slate-300 rounded-xl">
               등록된 시험 일정이 없습니다.
             </div>
           ) : (
-            <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-              {roadmapEvents.map((ev) => {
-                const meta = EVENT_TYPE_META[ev.type] || EVENT_TYPE_META.mock;
+            <div className="divide-y divide-slate-200 border border-slate-200 rounded-xl overflow-hidden">
+              {sortedRoadmapEvents.map((ev) => {
+                const sStr = ev.startDate || ev.date;
+                const eStr = ev.endDate || sStr;
+                const pastel = hexToPastelStyle(ev.color || '#e11d48');
+                const dday = calcDdayLabel(sStr, today);
+
                 return (
                   <div
                     key={ev.id}
-                    className="px-3 py-2.5 flex items-center justify-between gap-2 text-xs"
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-2 bg-white hover:bg-slate-50/70"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
                       <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: ev.color || meta.defaultColor }}
-                      />
-                      <span className="px-1.5 py-0.5 rounded bg-slate-100 text-[10.5px] font-bold text-black shrink-0">
-                        {meta.label}
+                        style={pastel}
+                        className="px-2 py-0.5 rounded-[4px] border text-[10.5px] font-bold text-black shrink-0"
+                      >
+                        {getEventTypeBadge(ev.type)}
                       </span>
-                      <span className="font-bold text-black truncate">{ev.title}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="font-bold text-black truncate">
+                          {ev.title}
+                        </div>
+                        <div className="font-mono text-[11px] text-black/65">
+                          {formatFullRange(sStr, eStr)}
+                        </div>
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-mono text-[11px] text-black/70">
-                        {meta.isRange ? `${ev.startDate} ~ ${ev.endDate}` : ev.date}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteRoadmapEvent(ev.id)}
-                        className="p-1 rounded-lg text-black/50 hover:text-rose-600 hover:bg-rose-50"
-                        title="일정 삭제"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {dday && (
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 font-mono text-[10.5px] font-bold text-black">
+                          {dday}
+                        </span>
+                      )}
+                      {ev.type !== 'csat' && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteRoadmapEvent(ev.id)}
+                          className="p-1.5 rounded-lg text-black/45 hover:text-rose-600 hover:bg-rose-50"
+                          title="일정 삭제"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
               })}
             </div>
           )}
-        </section>
-
-        {/* 우측: 강좌별 수강 기간 입력 및 로드맵 확정 관리 */}
-        <section className="lg:col-span-7 rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
-              <Calendar className="w-4 h-4 text-black" />
-              <h2 className="text-sm font-bold text-black">강좌별 수강 기간 설정</h2>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1">
-              {state.subjects.map((sub) => (
-                <button
-                  key={sub.id}
-                  type="button"
-                  onClick={() => setEditorSubjectId(sub.id)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
-                    editorSubjectId === sub.id
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-black border-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  {sub.name}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl max-h-72 overflow-y-auto">
-            {editorCourses.map((crs) => {
-              const instName = instMap.get(crs.instructorId) || '';
-              return (
-                <div
-                  key={crs.id}
-                  className="px-3 py-2.5 flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs"
-                >
-                  <div className="min-w-[140px] flex-1">
-                    <div className="font-bold text-black">
-                      {instName ? `${instName} · ` : ''}
-                      {getCourseDisplayLabel(crs)}
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <input
-                      type="date"
-                      value={crs.startDate || ''}
-                      onChange={(e) =>
-                        onUpdateCourse(crs.id, { startDate: e.target.value })
-                      }
-                      className="h-8 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black bg-white"
-                    />
-                    <span className="text-black/60">~</span>
-                    <input
-                      type="date"
-                      value={crs.endDate || ''}
-                      onChange={(e) =>
-                        onUpdateCourse(crs.id, { endDate: e.target.value })
-                      }
-                      className="h-8 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black bg-white"
-                    />
-
-                    <label className="inline-flex items-center gap-1.5 ml-1 px-2 py-1 rounded-lg border border-slate-300 bg-slate-50 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={Boolean(crs.isPeriodConfirmed)}
-                        onChange={(e) =>
-                          onUpdateCourse(crs.id, {
-                            isPeriodConfirmed: e.target.checked,
-                          })
-                        }
-                        className="rounded border-slate-400"
-                      />
-                      <span className="text-[11px] font-bold text-black">확정</span>
-                    </label>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </section>
+        </div>
       </div>
 
-      {/* 시험 일정 추가 모달 */}
-      {showEventModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+      {/* 시험 · 주요 일정 추가 모달 */}
+      {showAddEventModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => setShowAddEventModal(false)}
+        >
           <form
-            onSubmit={handleSubmitEvent}
-            className="max-w-md w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3.5 shadow-xl text-xs text-black"
+            onSubmit={handleCreateRoadmapEvent}
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-sm w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3.5 shadow-xl text-xs text-black"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-black">시험 일정 추가</h3>
+              <div className="flex items-center gap-1.5 text-sm font-black text-black">
+                <Calendar className="w-4 h-4" />
+                <span>시험 · 주요 일정 추가</span>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowEventModal(false)}
-                className="p-1 rounded-lg hover:bg-slate-100 text-black"
+                onClick={() => setShowAddEventModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-black/60"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* 유형 선택 */}
-            <div>
-              <label className="block text-[11px] font-semibold text-black mb-1.5">
-                일정 유형
-              </label>
-              <div className="grid grid-cols-3 gap-1.5">
-                {[
-                  { key: 'csat', label: '수능' },
-                  { key: 'mock', label: '모의고사' },
-                  { key: 'school_exam', label: '내신대비' },
-                ].map((opt) => (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => handleSelectEventType(opt.key)}
-                    className={`h-9 rounded-xl border font-bold transition-colors ${
-                      eventForm.type === opt.key
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-black border-slate-300 hover:bg-slate-50'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+            <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              {EVENT_TYPE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setEvType(opt.key)}
+                  className={`py-1.5 rounded-lg font-bold transition-colors ${
+                    evType === opt.key
+                      ? 'bg-slate-900 text-white'
+                      : 'text-black/65 hover:text-black'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
 
-            {/* 이름 */}
-            <div>
-              <label className="block text-[11px] font-semibold text-black mb-1">일정 이름</label>
-              <input
-                type="text"
-                placeholder={
-                  eventForm.type === 'csat'
-                    ? '예: 2028 수능'
-                    : eventForm.type === 'mock'
-                    ? '예: 6월 평가원 모의고사'
-                    : '예: 1학기 중간고사 내신대비'
-                }
-                value={eventForm.title}
-                onChange={(e) => setEventForm((f) => ({ ...f, title: e.target.value }))}
-                className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
-                autoFocus
-              />
-            </div>
+            <input
+              type="text"
+              placeholder="일정 이름 (예: 1학기 중간고사, 6월 모평)"
+              value={evTitle}
+              onChange={(e) => setEvTitle(e.target.value)}
+              className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
+              autoFocus
+            />
 
-            {/* 날짜 또는 기간 입력 */}
-            {eventForm.type === 'school_exam' ? (
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-[11px] font-semibold text-black mb-1">
-                    시작 날짜
-                  </label>
-                  <input
-                    type="date"
-                    value={eventForm.startDate}
-                    onChange={(e) =>
-                      setEventForm((f) => ({ ...f, startDate: e.target.value }))
-                    }
-                    className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-xs text-black"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-black mb-1">
-                    종료 날짜
-                  </label>
-                  <input
-                    type="date"
-                    value={eventForm.endDate}
-                    onChange={(e) =>
-                      setEventForm((f) => ({ ...f, endDate: e.target.value }))
-                    }
-                    className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-xs text-black"
-                  />
-                </div>
-              </div>
-            ) : (
-              <div>
-                <label className="block text-[11px] font-semibold text-black mb-1">시험 날짜</label>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-black/70">시작일</label>
                 <input
                   type="date"
-                  value={eventForm.date}
-                  onChange={(e) => setEventForm((f) => ({ ...f, date: e.target.value }))}
-                  className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-xs text-black"
+                  value={evStartDate}
+                  onChange={(e) => {
+                    setEvStartDate(e.target.value);
+                    if (!evEndDate || evEndDate < e.target.value) {
+                      setEvEndDate(e.target.value);
+                    }
+                  }}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-[11px] text-black"
                 />
               </div>
-            )}
+              <div className="space-y-1">
+                <label className="text-[11px] font-bold text-black/70">종료일</label>
+                <input
+                  type="date"
+                  value={evEndDate}
+                  min={evStartDate || undefined}
+                  onChange={(e) => setEvEndDate(e.target.value)}
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-[11px] text-black"
+                />
+              </div>
+            </div>
 
-            {/* 유형별 색상 선택 */}
-            <div>
-              <label className="block text-[11px] font-semibold text-black mb-1.5">
-                표시 색상 선택 ({eventForm.type === 'school_exam' ? '연한 배경색' : '점선 색상'})
-              </label>
-              <div className="flex flex-wrap items-center gap-2">
-                {['#ef4444', ...FIXED_EVENT_COLORS.filter((c) => c !== '#dc2626')].map((hex) => (
+            <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="flex items-center gap-1.5">
+                {EVENT_PRESET_COLORS.map((hex) => (
                   <button
                     key={hex}
                     type="button"
-                    onClick={() => setEventForm((f) => ({ ...f, color: hex }))}
+                    onClick={() => setEvColor(hex)}
                     style={{ backgroundColor: hex }}
-                    className={`w-7 h-7 rounded-full border-2 transition-transform ${
-                      eventForm.color === hex ? 'border-black scale-110' : 'border-transparent'
+                    className={`w-6 h-6 rounded-full border-2 transition-transform ${
+                      evColor === hex
+                        ? 'border-black scale-110'
+                        : 'border-white shadow-2xs'
                     }`}
                   />
                 ))}
-                <input
-                  type="color"
-                  value={eventForm.color}
-                  onChange={(e) => setEventForm((f) => ({ ...f, color: e.target.value }))}
-                  className="w-7 h-7 rounded cursor-pointer border border-slate-300"
-                  title="직접 색상 선택"
-                />
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowAddEventModal(false)}
+                  className="h-9 px-3 rounded-xl border border-slate-300 font-semibold text-black"
+                >
+                  취소
+                </button>
+                <button
+                  type="submit"
+                  className="h-9 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>등록</span>
+                </button>
               </div>
             </div>
+          </form>
+        </div>
+      )}
 
-            <div className="flex justify-end gap-2 pt-1">
+      {/* 블록 클릭 상세 팝업 */}
+      {inspectItem && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4"
+          onClick={() => setInspectItem(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-sm w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3 shadow-xl text-xs text-black"
+          >
+            <div className="flex items-start justify-between gap-2">
+              <div className="space-y-1">
+                <span className="inline-block px-2 py-0.5 rounded-[4px] bg-slate-100 border border-slate-300 text-[10.5px] font-bold text-black">
+                  {inspectItem.badge}
+                </span>
+                <h3 className="text-sm font-black text-black break-words">
+                  {inspectItem.title}
+                </h3>
+                <div className="font-mono text-xs text-black/75">
+                  {formatFullRange(inspectItem.startStr, inspectItem.endStr)} (
+                  {inspectItem.durationDays}일)
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowEventModal(false)}
-                className="h-9 px-3.5 rounded-xl border border-slate-300 text-black font-semibold"
+                onClick={() => setInspectItem(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-black/60"
               >
-                취소
-              </button>
-              <button
-                type="submit"
-                className="h-9 px-4 rounded-xl bg-slate-900 text-white font-semibold hover:bg-slate-800"
-              >
-                추가
+                <X className="w-4 h-4" />
               </button>
             </div>
-          </form>
+
+            <div className="flex justify-end gap-2 pt-2">
+              {inspectItem.canDelete && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDeleteRoadmapEvent(inspectItem.id);
+                    setInspectItem(null);
+                  }}
+                  className="h-8 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>삭제</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInspectItem(null)}
+                className="h-8 px-3.5 rounded-xl border border-slate-300 font-semibold text-black"
+              >
+                닫기
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

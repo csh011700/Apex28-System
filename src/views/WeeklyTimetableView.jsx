@@ -54,16 +54,32 @@ function formatShortDate(dateStr) {
   return `${Number(parts[1])}/${Number(parts[2])}`;
 }
 
-function getContrastTextColor(hex) {
-  if (!hex || typeof hex !== 'string') return '#ffffff';
-  const cleaned = hex.replace('#', '').trim();
-  if (cleaned.length !== 6) return '#ffffff';
+function hexToPastelStyle(hex) {
+  const cleaned = String(hex || '#64748b').replace('#', '').trim();
+  if (cleaned.length !== 6) {
+    return {
+      backgroundColor: '#f1f5f9',
+      borderColor: '#94a3b8',
+      color: '#000000',
+    };
+  }
   const r = parseInt(cleaned.slice(0, 2), 16);
   const g = parseInt(cleaned.slice(2, 4), 16);
   const b = parseInt(cleaned.slice(4, 6), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return '#ffffff';
-  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-  return luminance > 0.68 ? '#111827' : '#ffffff';
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
+    return {
+      backgroundColor: '#f1f5f9',
+      borderColor: '#94a3b8',
+      color: '#000000',
+    };
+  }
+  const mixBg = (c) => Math.round(255 * 0.87 + c * 0.13);
+  const mixBorder = (c) => Math.round(255 * 0.42 + c * 0.58);
+  return {
+    backgroundColor: `rgb(${mixBg(r)}, ${mixBg(g)}, ${mixBg(b)})`,
+    borderColor: `rgb(${mixBorder(r)}, ${mixBorder(g)}, ${mixBorder(b)})`,
+    color: '#000000',
+  };
 }
 
 function getEventTypeLabel(type) {
@@ -402,9 +418,6 @@ export default function WeeklyTimetableView({
         color: finalColor,
       }));
       onAddRecurringItems(recurringPayloads);
-
-      // 현재 주가 아직 weeklyTimetables에 저장되지 않았더라도,
-      // 이미 저장된 주라면 onAddRecurringItems가 자동 반영하므로 추가 작업 불필요
     } else {
       const newBlocks = targetDays.map((dayIdx) => ({
         id: uid('blk'),
@@ -451,25 +464,13 @@ export default function WeeklyTimetableView({
     if (blk.type === 'class') {
       const sub = state.subjects.find((s) => s.id === blk.subjectId);
       const bg = sub?.color || '#2563eb';
-      return {
-        backgroundColor: bg,
-        color: getContrastTextColor(bg),
-        borderColor: 'rgba(0,0,0,0.12)',
-      };
+      return hexToPastelStyle(bg);
     }
     if (blk.type === 'commute') {
-      return {
-        backgroundColor: '#e2e8f0',
-        color: '#0f172a',
-        borderColor: '#94a3b8',
-      };
+      return hexToPastelStyle('#64748b');
     }
     const bg = blk.color || '#475569';
-    return {
-      backgroundColor: bg,
-      color: getContrastTextColor(bg),
-      borderColor: 'rgba(0,0,0,0.14)',
-    };
+    return hexToPastelStyle(bg);
   };
 
   const isCustomColorNotInFavorites =
@@ -685,7 +686,7 @@ export default function WeeklyTimetableView({
                     />
                   )}
 
-                  {/* 일정 블록 */}
+                  {/* 일정 블록 (파스텔 톤 + 각진 모서리 + 테두리 + 검정 글씨) */}
                   {laidOut.map(({ block, colIdx, totalCols }) => {
                     const clampedStart = Math.max(
                       TIMETABLE_START_MIN,
@@ -722,18 +723,18 @@ export default function WeeklyTimetableView({
                           width: `calc(${widthPct}% - 4px)`,
                           ...styleObj,
                         }}
-                        className="absolute z-10 rounded-lg border px-1.5 py-1 text-left overflow-hidden shadow-2xs hover:brightness-95 transition"
+                        className="absolute z-10 rounded-[4px] border px-1.5 py-1 text-left text-black overflow-hidden shadow-2xs hover:brightness-95 transition"
                       >
                         <div className="flex items-start justify-between gap-1">
-                          <span className="text-[11px] font-bold leading-tight line-clamp-2 break-all">
+                          <span className="text-[10.5px] font-bold text-black leading-tight line-clamp-2 break-all">
                             {block.title}
                           </span>
                           {block.recurringId && (
-                            <Repeat className="w-3 h-3 shrink-0 opacity-85 mt-0.5" />
+                            <Repeat className="w-3 h-3 shrink-0 text-black/70 mt-0.5" />
                           )}
                         </div>
                         {heightPx >= 34 && (
-                          <div className="font-mono text-[9.5px] opacity-85 mt-0.5 truncate">
+                          <div className="font-mono text-[9px] text-black/75 mt-0.5 truncate">
                             {formatClockMin(block.startMin)}~
                             {formatClockMin(block.endMin)}
                           </div>
@@ -1085,11 +1086,11 @@ export default function WeeklyTimetableView({
             <div className="flex items-start justify-between gap-2">
               <div className="space-y-1">
                 <div className="flex items-center gap-1.5">
-                  <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-[10.5px] font-bold text-black">
+                  <span className="px-2 py-0.5 rounded-[4px] bg-slate-100 border border-slate-300 text-[10.5px] font-bold text-black">
                     {getEventTypeLabel(selectedBlock.type)}
                   </span>
                   {selectedBlock.recurringId && (
-                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10.5px] font-bold">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[4px] bg-slate-900 text-white text-[10.5px] font-bold">
                       <Repeat className="w-3 h-3" />
                       매주 반복
                     </span>

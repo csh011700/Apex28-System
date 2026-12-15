@@ -1,4 +1,5 @@
 import {
+  FIXED_EVENT_COLORS,
   getDefaultReviewRounds,
   safePct,
   addDaysKst,
@@ -255,15 +256,16 @@ export function buildDefaultWeekTimetable(state, weekStartMonday) {
       if (rc.dayOfWeek !== dayIdx) continue;
       if (rc.startDate && dayDate < rc.startDate) continue;
       if (rc.endDate && dayDate > rc.endDate) continue;
+      const blockType = rc.type || 'class';
       blocks.push({
         id: `auto_${rc.id}_${weekStartMonday}`,
         dayOfWeek: dayIdx,
         startMin: rc.startMin,
         endMin: rc.endMin,
-        type: 'class',
+        type: blockType,
         title: rc.title,
-        subjectId: rc.subjectId,
-        color: '',
+        subjectId: blockType === 'class' ? rc.subjectId || '' : '',
+        color: blockType === 'fixed' || blockType === 'school' ? rc.color || '' : '',
         recurringId: rc.id,
       });
     }
@@ -380,6 +382,9 @@ export function parseAndValidateBackupJson(rawText) {
           ? candidate.recurringClasses
           : [],
         roadmapEvents: Array.isArray(candidate.roadmapEvents) ? candidate.roadmapEvents : [],
+        favoriteEventColors: Array.isArray(candidate.favoriteEventColors)
+          ? candidate.favoriteEventColors
+          : [...FIXED_EVENT_COLORS],
       },
       exportedAt: parsed?.exportedAt || '',
     };

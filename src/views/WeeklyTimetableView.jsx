@@ -1,23 +1,25 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
   Plus,
   RotateCcw,
   Trash2,
+  Repeat,
   X,
   Clock,
+  GraduationCap,
+  Car,
+  Pin,
+  School,
 } from 'lucide-react';
 import {
-  WEEKDAY_LABELS,
-  TIMETABLE_START_MIN,
-  TIMETABLE_END_MIN,
   FIXED_EVENT_COLORS,
   getKstToday,
   addDaysKst,
   getWeekStartMonday,
-  minToTimeLabel,
-  minToAxisLabel,
+  TIMETABLE_START_MIN,
+  TIMETABLE_END_MIN,
   formatMinShort,
   uid,
 } from '../utils/constants';
@@ -26,852 +28,1137 @@ import {
   calcWeekNetStudySummary,
 } from '../utils/progressEngine';
 
-const PX_PER_10MIN = 8; // 10분 = 8px, 1시간 = 48px, 20시간 = 960px
-const TOTAL_GRID_HEIGHT = ((TIMETABLE_END_MIN - TIMETABLE_START_MIN) / 10) * PX_PER_10MIN;
-const HOUR_MARKS = Array.from({ length: 21 }, (_, i) => TIMETABLE_START_MIN + i * 60);
-const TIME_OPTIONS = Array.from(
-  { length: (TIMETABLE_END_MIN - TIMETABLE_START_MIN) / 10 + 1 },
-  (_, i) => TIMETABLE_START_MIN + i * 10
-);
+const DAY_LABELS = ['월', '화', '수', '목', '금', '토', '일'];
+const HOUR_HEIGHT = 48; // 1시간당 픽셀 높이
 
+const EVENT_TYPE_TABS = [
+  { key: 'class', label: '수업', icon: GraduationCap },
+  { key: 'commute', label: '이동 시간', icon: Car },
+  { key: 'fixed', label: '고정 일정', icon: Pin },
+  { key: 'school', label: '학교', icon: School },
+];
+
+const MINUTE_OPTIONS = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55];
+
+function formatClockMin(totalMin) {
+  const safe = Math.max(0, Math.floor(Number(totalMin) || 0));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+function formatShortDate(dateStr) {
+  if (!dateStr || typeof dateStr !== 'string') return '';
+  const parts = dateStr.split('-');
+  if (parts.length !== 3) return dateStr;
+  return `${Number(parts[1])}/${Number(parts[2])}`;
+}
+
+function getContrastTextColor(hex) {
+  if (!hex || typeof hex !== 'string') return '#ffffff';
+  const cleaned = hex.replace('#', '').trim();
+  if (cleaned.length !== 6) return '#ffffff';
+  const r = parseInt(cleaned.slice(0, 2), 16);
+  const g = parseInt(cleaned.slice(2, 4), 16);
+  const b = parseInt(cleaned.slice(4, 6), 16);
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return '#ffffff';
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.68 ? '#111827' : '#ffffff';
+}
+
+function getEventTypeLabel(type) {
+  if (type === 'class') return '수업';
+  if (type === 'commute') return '이동 시간';
+  if (type === 'school') return '학교';
+  return '고정 일정';
+}
+
+// 겹치는 블록 가로 분할 배치 계산
 function layoutDayBlocks(blocks) {
   const sorted = [...blocks].sort(
     (a, b) => a.startMin - b.startMin || b.endMin - a.endMin
   );
-  const placed = [];
+  const result = [];
+  let cluster = [];
+  let clusterEnd = -1;
 
-  for (const b of sorted) {
-    const overlapping = placed.filter(
-      (p) => p.startMin < b.endMin && p.endMin > b.startMin
-    );
-    const usedCols = new Set(overlapping.map((p) => p.col));
-    let col = 0;
-    while (usedCols.has(col)) col += 1;
-    placed.push({ ...b, col, totalCols: 1 });
+  const flushCluster = () => {
+    if (cluster.length === 0) return;
+    const cols = [];
+    const placed = cluster.map((blk) => {
+      let colIdx = cols.findIndex((endMin) => endMin <= blk.startMin);
+      if (colIdx === -1) {
+        colIdx = cols.length;
+        cols.push(blk.endMin);
+      } else {
+        cols[colIdx] = blk.endMin;
+      }
+      return { blk, colIdx };
+    });
+    const totalCols = Math.max(1, cols.length);
+    for (const item of placed) {
+      result.push({
+        block: item.blk,
+        colIdx: item.colIdx,
+        totalCols,
+      });
+    }
+    cluster = [];
+    clusterEnd = -1;
+  };
+
+  for (const blk of sorted) {
+    if (cluster.length === 0) {
+      cluster.push(blk);
+      clusterEnd = blk.endMin;
+    } else if (blk.startMin < clusterEnd) {
+      cluster.push(blk);
+      clusterEnd = Math.max(clusterEnd, blk.endMin);
+    } else {
+      flushCluster();
+      cluster.push(blk);
+      clusterEnd = blk.endMin;
+    }
+  }
+  flushCluster();
+  return result;
+}
+
+function TimeSplitSelect({ valueMin, onChangeMin, minAllowed, maxAllowed }) {
+  const safeVal = Math.max(minAllowed, Math.min(maxAllowed, valueMin));
+  const curH = Math.floor(safeVal / 60);
+  const curM = safeVal % 60;
+  const startH = Math.floor(minAllowed / 60);
+  const endH = Math.floor(maxAllowed / 60);
+
+  const hours = [];
+  for (let h = startH; h <= endH; h += 1) {
+    hours.push(h);
   }
 
-  for (const item of placed) {
-    const group = placed.filter(
-      (p) => p.startMin < item.endMin && p.endMin > item.startMin
-    );
-    const maxCol = Math.max(...group.map((g) => g.col));
-    item.totalCols = maxCol + 1;
-  }
+  const handleHourChange = (nextH) => {
+    const candidate = nextH * 60 + curM;
+    onChangeMin(Math.max(minAllowed, Math.min(maxAllowed, candidate)));
+  };
 
-  return placed;
+  const handleMinuteChange = (nextM) => {
+    const candidate = curH * 60 + nextM;
+    onChangeMin(Math.max(minAllowed, Math.min(maxAllowed, candidate)));
+  };
+
+  const validMinutes = MINUTE_OPTIONS.filter((m) => {
+    const v = curH * 60 + m;
+    return v >= minAllowed && v <= maxAllowed;
+  });
+
+  return (
+    <div className="inline-flex items-center gap-1">
+      <select
+        value={curH}
+        onChange={(e) => handleHourChange(Number(e.target.value))}
+        className="h-9 px-2 rounded-xl border border-slate-300 bg-white font-mono text-xs font-bold text-black"
+      >
+        {hours.map((h) => (
+          <option key={h} value={h}>
+            {String(h).padStart(2, '0')}시
+          </option>
+        ))}
+      </select>
+      <select
+        value={validMinutes.includes(curM) ? curM : validMinutes[0] ?? 0}
+        onChange={(e) => handleMinuteChange(Number(e.target.value))}
+        className="h-9 px-2 rounded-xl border border-slate-300 bg-white font-mono text-xs font-bold text-black"
+      >
+        {validMinutes.map((m) => (
+          <option key={m} value={m}>
+            {String(m).padStart(2, '0')}분
+          </option>
+        ))}
+      </select>
+    </div>
+  );
 }
 
 export default function WeeklyTimetableView({
   state,
   onUpdateWeekTimetable,
   onResetWeekTimetable,
-  onAddRecurringClass,
+  onAddRecurringItems,
+  onCancelRecurringFromWeek,
+  onAddFavoriteEventColor,
+  onRemoveFavoriteEventColor,
 }) {
   const today = getKstToday();
-  const [weekStart, setWeekStart] = useState(() => getWeekStartMonday(today));
+  const currentWeekMonday = getWeekStartMonday(today);
+  const [weekStartMonday, setWeekStartMonday] = useState(currentWeekMonday);
+
+  // 추가 모달 상태
   const [showAddModal, setShowAddModal] = useState(false);
+  const [eventType, setEventType] = useState('class'); // 'class' | 'commute' | 'fixed' | 'school'
+  const [subjectId, setSubjectId] = useState(
+    () => state.subjects[0]?.id || 'sub_math'
+  );
+  const [title, setTitle] = useState('');
+  const [singleDay, setSingleDay] = useState(0); // 수업 단일 요일
+  const [multiDays, setMultiDays] = useState([0]); // 이동/고정/학교 다중 요일
+  const [startMin, setStartMin] = useState(9 * 60);
+  const [endMin, setEndMin] = useState(11 * 60);
+  const [isRecurring, setIsRecurring] = useState(false);
+  const [repeatStartDate, setRepeatStartDate] = useState(weekStartMonday);
+  const [repeatEndDate, setRepeatEndDate] = useState('');
+  const [selectedColor, setSelectedColor] = useState(
+    () => (state.favoriteEventColors && state.favoriteEventColors[0]) || FIXED_EVENT_COLORS[0] || '#475569'
+  );
+  const [formError, setFormError] = useState('');
+
+  // 즐겨찾기 색상 롱프레스 삭제 상태
+  const [deletableColorHex, setDeletableColorHex] = useState('');
+  const longPressTimerRef = useRef(null);
+  const longPressTriggeredRef = useRef(false);
+
+  // 블록 클릭 상세/삭제 모달 상태
   const [selectedBlock, setSelectedBlock] = useState(null);
 
-  const [form, setForm] = useState({
-    type: 'class', // 'class' | 'travel' | 'fixed'
-    dayOfWeek: 0,
-    startMin: 13 * 60,
-    endMin: 14 * 60,
-    title: '',
-    subjectId: state.subjects[0]?.id || 'sub_math',
-    color: FIXED_EVENT_COLORS[0],
-    makeRecurring: false,
-    recurringStartDate: weekStart,
-    recurringEndDate: addDaysKst(weekStart, 83),
-  });
-
-  const weekData = useMemo(
-    () => getWeekTimetable(state, weekStart),
-    [state, weekStart]
+  const favoriteColors = useMemo(
+    () =>
+      Array.isArray(state.favoriteEventColors)
+        ? state.favoriteEventColors
+        : FIXED_EVENT_COLORS,
+    [state.favoriteEventColors]
   );
 
-  const weekSummary = useMemo(
+  const weekData = useMemo(
+    () => getWeekTimetable(state, weekStartMonday),
+    [state, weekStartMonday]
+  );
+
+  const netSummary = useMemo(
     () => calcWeekNetStudySummary(weekData),
     [weekData]
   );
 
   const weekDates = useMemo(
-    () => Array.from({ length: 7 }, (_, i) => addDaysKst(weekStart, i)),
-    [weekStart]
+    () => Array.from({ length: 7 }, (_, i) => addDaysKst(weekStartMonday, i)),
+    [weekStartMonday]
   );
 
-  const weekEnd = weekDates[6];
-  const isCustomSaved = Boolean(state.weeklyTimetables?.[weekStart]);
+  const hourMarks = useMemo(() => {
+    const startH = Math.floor(TIMETABLE_START_MIN / 60);
+    const endH = Math.ceil(TIMETABLE_END_MIN / 60);
+    const arr = [];
+    for (let h = startH; h <= endH; h += 1) {
+      arr.push(h);
+    }
+    return arr;
+  }, []);
 
-  const handleWakeChange = (val) => {
-    const nextWake = Number(val);
-    const nextSleep = Math.max(nextWake + 60, weekData.sleepMin);
-    onUpdateWeekTimetable(weekStart, {
+  const totalGridHeight =
+    ((TIMETABLE_END_MIN - TIMETABLE_START_MIN) / 60) * HOUR_HEIGHT;
+
+  useEffect(() => {
+    return () => {
+      if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
+    };
+  }, []);
+
+  // --- 기상/수면 시간 변경 ---
+  const handleWakeChange = (nextWake) => {
+    const clampedWake = Math.min(nextWake, weekData.sleepMin - 60);
+    onUpdateWeekTimetable(weekStartMonday, {
       ...weekData,
-      wakeMin: nextWake,
-      sleepMin: Math.min(TIMETABLE_END_MIN, nextSleep),
+      wakeMin: clampedWake,
     });
   };
 
-  const handleSleepChange = (val) => {
-    const nextSleep = Number(val);
-    const nextWake = Math.min(weekData.wakeMin, nextSleep - 60);
-    onUpdateWeekTimetable(weekStart, {
+  const handleSleepChange = (nextSleep) => {
+    const clampedSleep = Math.max(nextSleep, weekData.wakeMin + 60);
+    onUpdateWeekTimetable(weekStartMonday, {
       ...weekData,
-      wakeMin: Math.max(TIMETABLE_START_MIN, nextWake),
-      sleepMin: nextSleep,
+      sleepMin: clampedSleep,
     });
   };
 
-  const openAddModal = (presetType = 'class', presetDay = 0) => {
-    setForm({
-      type: presetType,
-      dayOfWeek: presetDay,
-      startMin: presetType === 'travel' ? 12 * 60 + 30 : 14 * 60,
-      endMin: presetType === 'travel' ? 13 * 60 + 30 : 16 * 60,
-      title: presetType === 'travel' ? '이동 시간' : '',
-      subjectId: state.subjects[0]?.id || 'sub_math',
-      color: FIXED_EVENT_COLORS[0],
-      makeRecurring: false,
-      recurringStartDate: weekStart,
-      recurringEndDate: addDaysKst(weekStart, 83),
-    });
+  // --- 추가 모달 열기 ---
+  const openAddModal = (presetDay = 0, presetStartMin = 9 * 60) => {
+    const safeStart = Math.max(
+      TIMETABLE_START_MIN,
+      Math.min(TIMETABLE_END_MIN - 30, presetStartMin)
+    );
+    const safeEnd = Math.min(TIMETABLE_END_MIN, safeStart + 60);
+    setEventType('class');
+    setTitle('');
+    setSingleDay(presetDay);
+    setMultiDays([presetDay]);
+    setStartMin(safeStart);
+    setEndMin(safeEnd);
+    setIsRecurring(false);
+    setRepeatStartDate(weekStartMonday);
+    setRepeatEndDate('');
+    setSelectedColor(favoriteColors[0] || FIXED_EVENT_COLORS[0] || '#475569');
+    setDeletableColorHex('');
+    setFormError('');
     setShowAddModal(true);
   };
 
-  const handleSubmitBlock = (e) => {
-    e.preventDefault();
-    const s = Math.max(TIMETABLE_START_MIN, Number(form.startMin));
-    const en = Math.min(TIMETABLE_END_MIN, Number(form.endMin));
-    if (en <= s) return;
+  const toggleMultiDay = (dayIdx) => {
+    setMultiDays((prev) =>
+      prev.includes(dayIdx)
+        ? prev.filter((d) => d !== dayIdx)
+        : [...prev, dayIdx].sort((a, b) => a - b)
+    );
+  };
 
-    const sub = state.subjects.find((item) => item.id === form.subjectId);
-    let finalTitle = form.title.trim();
-    if (!finalTitle) {
-      if (form.type === 'class') finalTitle = `${sub ? sub.name : '과목'} 수업`;
-      else if (form.type === 'travel') finalTitle = '이동 시간';
-      else finalTitle = '고정 일정';
+  // --- 즐겨찾기 색상 롱프레스 핸들러 ---
+  const clearLongPress = () => {
+    if (longPressTimerRef.current) {
+      clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+
+  const handleColorPressStart = (hex) => {
+    clearLongPress();
+    longPressTriggeredRef.current = false;
+    longPressTimerRef.current = setTimeout(() => {
+      longPressTriggeredRef.current = true;
+      setDeletableColorHex(hex);
+    }, 450);
+  };
+
+  const handleColorPressEnd = () => {
+    clearLongPress();
+  };
+
+  const handleColorClick = (hex) => {
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
+    setSelectedColor(hex);
+    if (deletableColorHex && deletableColorHex.toLowerCase() !== hex.toLowerCase()) {
+      setDeletableColorHex('');
+    }
+  };
+
+  const handleRemoveFavorite = (e, hex) => {
+    e.stopPropagation();
+    onRemoveFavoriteEventColor(hex);
+    if (deletableColorHex.toLowerCase() === hex.toLowerCase()) {
+      setDeletableColorHex('');
+    }
+  };
+
+  // --- 일정 저장 ---
+  const handleSubmitEvent = (e) => {
+    e.preventDefault();
+    setFormError('');
+
+    if (endMin <= startMin) {
+      setFormError('종료 시간은 시작 시간보다 늦어야 합니다.');
+      return;
     }
 
-    const newBlock = {
-      id: uid('blk'),
-      dayOfWeek: Number(form.dayOfWeek),
-      startMin: s,
-      endMin: en,
-      type: form.type,
-      title: finalTitle,
-      subjectId: form.type === 'class' ? form.subjectId : '',
-      color: form.type === 'fixed' ? form.color : '',
-    };
+    const targetDays = eventType === 'class' ? [singleDay] : multiDays;
+    if (targetDays.length === 0) {
+      setFormError('최소 1개 이상의 요일을 선택해 주세요.');
+      return;
+    }
 
-    onUpdateWeekTimetable(weekStart, {
-      ...weekData,
-      blocks: [...weekData.blocks, newBlock],
-    });
+    if (isRecurring && repeatStartDate && repeatEndDate && repeatEndDate < repeatStartDate) {
+      setFormError('반복 종료일은 시작일보다 빠를 수 없습니다.');
+      return;
+    }
 
-    if (form.type === 'class' && form.makeRecurring && onAddRecurringClass) {
-      onAddRecurringClass({
-        subjectId: form.subjectId,
-        courseId: '',
+    const defaultTitle =
+      eventType === 'commute'
+        ? '이동 시간'
+        : eventType === 'school'
+        ? '학교'
+        : eventType === 'fixed'
+        ? '고정 일정'
+        : `${state.subjects.find((s) => s.id === subjectId)?.name || '과목'} 수업`;
+
+    const finalTitle = title.trim() || defaultTitle;
+    const usesColor = eventType === 'fixed' || eventType === 'school';
+    const finalColor = usesColor ? selectedColor : '';
+
+    // 고정 일정 / 학교에서 새 색상을 선택했으면 즐겨찾기에 자동 등록
+    if (usesColor && finalColor) {
+      onAddFavoriteEventColor(finalColor);
+    }
+
+    if (isRecurring) {
+      // 여러 요일 선택 시 각 요일마다 별도의 recurringId로 등록 -> 추후 클릭한 요일 블록만 독립 삭제 가능
+      const recurringPayloads = targetDays.map((dayIdx) => ({
+        id: uid('rc'),
+        type: eventType,
+        subjectId: eventType === 'class' ? subjectId : '',
         title: finalTitle,
-        dayOfWeek: Number(form.dayOfWeek),
-        startMin: s,
-        endMin: en,
-        startDate: form.recurringStartDate || weekStart,
-        endDate: form.recurringEndDate || addDaysKst(weekStart, 83),
+        dayOfWeek: dayIdx,
+        startMin,
+        endMin,
+        startDate: repeatStartDate || weekStartMonday,
+        endDate: repeatEndDate || '',
+        color: finalColor,
+      }));
+      onAddRecurringItems(recurringPayloads);
+
+      // 현재 주가 아직 weeklyTimetables에 저장되지 않았더라도,
+      // 이미 저장된 주라면 onAddRecurringItems가 자동 반영하므로 추가 작업 불필요
+    } else {
+      const newBlocks = targetDays.map((dayIdx) => ({
+        id: uid('blk'),
+        dayOfWeek: dayIdx,
+        startMin,
+        endMin,
+        type: eventType,
+        title: finalTitle,
+        subjectId: eventType === 'class' ? subjectId : '',
+        color: finalColor,
+        recurringId: '',
+      }));
+      onUpdateWeekTimetable(weekStartMonday, {
+        ...weekData,
+        blocks: [...weekData.blocks, ...newBlocks],
       });
     }
 
     setShowAddModal(false);
   };
 
-  const handleDeleteBlock = (blockId) => {
-    onUpdateWeekTimetable(weekStart, {
+  // --- 블록 삭제 (이 주만 삭제 / 이번 주부터 매주 반복 취소) ---
+  const handleDeleteBlockThisWeekOnly = () => {
+    if (!selectedBlock) return;
+    onUpdateWeekTimetable(weekStartMonday, {
       ...weekData,
-      blocks: weekData.blocks.filter((b) => b.id !== blockId),
+      blocks: weekData.blocks.filter((b) => b.id !== selectedBlock.id),
     });
     setSelectedBlock(null);
   };
 
-  const wakeTopPx = ((weekData.wakeMin - TIMETABLE_START_MIN) / 10) * PX_PER_10MIN;
-  const sleepTopPx = ((weekData.sleepMin - TIMETABLE_START_MIN) / 10) * PX_PER_10MIN;
-
-  const laidOutByDay = useMemo(() => {
-    return Array.from({ length: 7 }, (_, dayIdx) =>
-      layoutDayBlocks(weekData.blocks.filter((b) => b.dayOfWeek === dayIdx))
+  const handleCancelBlockRecurringFromThisWeek = () => {
+    if (!selectedBlock || !selectedBlock.recurringId) return;
+    onCancelRecurringFromWeek(
+      selectedBlock.recurringId,
+      weekStartMonday,
+      selectedBlock.dayOfWeek,
+      selectedBlock.id
     );
-  }, [weekData.blocks]);
+    setSelectedBlock(null);
+  };
+
+  const getBlockVisualStyle = (blk) => {
+    if (blk.type === 'class') {
+      const sub = state.subjects.find((s) => s.id === blk.subjectId);
+      const bg = sub?.color || '#2563eb';
+      return {
+        backgroundColor: bg,
+        color: getContrastTextColor(bg),
+        borderColor: 'rgba(0,0,0,0.12)',
+      };
+    }
+    if (blk.type === 'commute') {
+      return {
+        backgroundColor: '#e2e8f0',
+        color: '#0f172a',
+        borderColor: '#94a3b8',
+      };
+    }
+    const bg = blk.color || '#475569';
+    return {
+      backgroundColor: bg,
+      color: getContrastTextColor(bg),
+      borderColor: 'rgba(0,0,0,0.14)',
+    };
+  };
+
+  const isCustomColorNotInFavorites =
+    (eventType === 'fixed' || eventType === 'school') &&
+    selectedColor &&
+    !favoriteColors.some(
+      (c) => String(c).toLowerCase() === String(selectedColor).toLowerCase()
+    );
 
   return (
     <div className="space-y-4 text-black">
-      {/* 상단 헤더 & 주차 이동 */}
+      {/* 상단 주간 네비게이션 + 통합 '+ 추가' 버튼 */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h1 className="text-lg font-bold text-black">주간 시간표 (방학 시간표)</h1>
-          <p className="text-xs text-black/70 mt-0.5">
-            매주 개별 시간표 관리 · 06:00 ~ 익일 02:00 (10분 단위 눈금)
-          </p>
-        </div>
-
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setWeekStart(getWeekStartMonday('2026-12-26'))}
-            className="h-9 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-black hover:bg-slate-50"
+            onClick={() => setWeekStartMonday((d) => addDaysKst(d, -7))}
+            className="p-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-black"
           >
-            개강 주 (12/26)
+            <ChevronLeft className="w-4 h-4" />
           </button>
-
-          <div className="flex items-center gap-1 bg-white border border-slate-300 rounded-xl px-1.5 py-1">
+          <div className="h-9 px-3 rounded-xl border border-slate-300 bg-white flex items-center font-mono text-xs font-bold text-black">
+            {weekDates[0]} ~ {weekDates[6]}
+          </div>
+          <button
+            type="button"
+            onClick={() => setWeekStartMonday((d) => addDaysKst(d, 7))}
+            className="p-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-black"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+          {weekStartMonday !== currentWeekMonday && (
             <button
               type="button"
-              onClick={() => setWeekStart((w) => addDaysKst(w, -7))}
-              className="p-1.5 rounded-lg hover:bg-slate-100 text-black"
-              title="이전 주"
+              onClick={() => setWeekStartMonday(currentWeekMonday)}
+              className="h-9 px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold"
             >
-              <ChevronLeft className="w-4 h-4" />
-            </button>
-            <span className="px-2 text-xs font-mono font-bold text-black">
-              {weekStart} ~ {weekEnd.slice(5)}
-            </span>
-            <button
-              type="button"
-              onClick={() => setWeekStart((w) => addDaysKst(w, 7))}
-              className="p-1.5 rounded-lg hover:bg-slate-100 text-black"
-              title="다음 주"
-            >
-              <ChevronRight className="w-4 h-4" />
-            </button>
-            {weekStart !== getWeekStartMonday(today) && (
-              <button
-                type="button"
-                onClick={() => setWeekStart(getWeekStartMonday(today))}
-                className="ml-1 px-2 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold"
-              >
-                이번 주
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* 상단 컨트롤 바: 기상/수면 시간 & 일정 추가 버튼 */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <div className="flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-black" />
-            <span className="font-bold text-black">목표 기상</span>
-            <select
-              value={weekData.wakeMin}
-              onChange={(e) => handleWakeChange(e.target.value)}
-              className="h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs font-semibold text-black"
-            >
-              {TIME_OPTIONS.filter((m) => m <= 14 * 60).map((m) => (
-                <option key={m} value={m}>
-                  {minToTimeLabel(m)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <span className="font-bold text-black">목표 수면</span>
-            <select
-              value={weekData.sleepMin}
-              onChange={(e) => handleSleepChange(e.target.value)}
-              className="h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs font-semibold text-black"
-            >
-              {TIME_OPTIONS.filter((m) => m >= 20 * 60).map((m) => (
-                <option key={m} value={m}>
-                  {minToTimeLabel(m)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {isCustomSaved && (
-            <button
-              type="button"
-              onClick={() => onResetWeekTimetable(weekStart)}
-              className="h-8 inline-flex items-center gap-1 px-2.5 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-[11px] font-semibold text-black"
-              title="고정 수업 기본값으로 되돌리기"
-            >
-              <RotateCcw className="w-3 h-3" />
-              <span>이 주 초기화</span>
+              이번 주
             </button>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => openAddModal('class', 0)}
-            className="h-8 inline-flex items-center gap-1 px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800"
+            onClick={() => onResetWeekTimetable(weekStartMonday)}
+            className="h-9 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-black inline-flex items-center gap-1.5"
+            title="이번 주 수동 편집 내역을 기본 반복 시간표로 초기화"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>수업 추가</span>
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>초기화</span>
           </button>
+
           <button
             type="button"
-            onClick={() => openAddModal('travel', 0)}
-            className="h-8 inline-flex items-center gap-1 px-3 rounded-xl border border-slate-300 bg-white text-black text-xs font-semibold hover:bg-slate-50"
+            onClick={() => openAddModal(0, 9 * 60)}
+            className="h-9 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-2xs"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>이동 시간</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => openAddModal('fixed', 0)}
-            className="h-8 inline-flex items-center gap-1 px-3 rounded-xl border border-slate-300 bg-white text-black text-xs font-semibold hover:bg-slate-50"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>고정 일정</span>
+            <Plus className="w-4 h-4" />
+            <span>추가</span>
           </button>
         </div>
       </div>
 
-      {/* 범례 */}
-      <div className="flex flex-wrap items-center gap-3 text-[11px] text-black px-1">
-        {state.subjects.map((sub) => (
-          <span key={sub.id} className="inline-flex items-center gap-1.5 font-semibold">
-            <span
-              className="w-2.5 h-2.5 rounded-xs"
-              style={{ backgroundColor: sub.color }}
+      {/* 기상 · 수면 시간 및 주간 최대 순공시간 요약 */}
+      <div className="rounded-2xl border border-slate-300 bg-white p-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <div className="flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-black/60" />
+            <span className="font-bold text-black">기상</span>
+            <TimeSplitSelect
+              valueMin={weekData.wakeMin}
+              onChangeMin={handleWakeChange}
+              minAllowed={TIMETABLE_START_MIN}
+              maxAllowed={weekData.sleepMin - 60}
             />
-            {sub.name}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <span className="font-bold text-black">취침</span>
+            <TimeSplitSelect
+              valueMin={weekData.sleepMin}
+              onChangeMin={handleSleepChange}
+              minAllowed={weekData.wakeMin + 60}
+              maxAllowed={TIMETABLE_END_MIN}
+            />
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-300 text-xs">
+          <span className="font-bold text-black/70">주간 최대 순공시간</span>
+          <span className="font-mono text-sm font-black text-black">
+            {formatMinShort(netSummary.totalMin)}
           </span>
-        ))}
-        <span className="inline-flex items-center gap-1.5 font-semibold">
-          <span
-            className="w-3.5 h-2.5 rounded-xs border border-slate-400"
-            style={{
-              backgroundImage:
-                'repeating-linear-gradient(-45deg, #9ca3af 0px, #9ca3af 1px, #ffffff 1px, #ffffff 4px)',
-            }}
-          />
-          이동 시간
-        </span>
-        <span className="inline-flex items-center gap-1.5 font-semibold">
-          <span className="w-2.5 h-2.5 rounded-xs bg-slate-300 border border-slate-400" />
-          수면 구간
-        </span>
+        </div>
       </div>
 
-      {/* 메인 주간 시간표 그리드 */}
-      <section className="rounded-2xl border border-slate-300 bg-white overflow-hidden shadow-2xs">
-        <div className="overflow-x-auto">
-          <div className="min-w-[820px]">
-            {/* 요일 헤더 */}
-            <div className="grid grid-cols-[56px_repeat(7,minmax(92px,1fr))_108px] border-b border-slate-300 bg-slate-50">
-              <div className="h-11 flex items-center justify-center text-[11px] font-bold text-black border-r border-slate-300">
-                시간
-              </div>
-              {WEEKDAY_LABELS.map((dayLabel, idx) => {
-                const dateStr = weekDates[idx];
-                const isToday = dateStr === today;
-                return (
+      {/* 주간 시간표 그리드 */}
+      <div className="rounded-2xl border border-slate-300 bg-white overflow-x-auto">
+        <div className="min-w-[700px]">
+          {/* 요일 헤더 */}
+          <div className="grid grid-cols-[56px_repeat(7,minmax(0,1fr))] border-b border-slate-300 bg-slate-50">
+            <div className="p-2 text-[10px] font-bold text-black/50 flex items-center justify-center border-r border-slate-200">
+              시간
+            </div>
+            {DAY_LABELS.map((label, dayIdx) => {
+              const dateStr = weekDates[dayIdx];
+              const isToday = dateStr === today;
+              return (
+                <div
+                  key={label}
+                  className={`p-2 text-center border-r last:border-r-0 border-slate-200 ${
+                    isToday ? 'bg-slate-900 text-white' : 'text-black'
+                  }`}
+                >
+                  <div className="text-xs font-black">
+                    {label}{' '}
+                    <span
+                      className={`font-mono text-[11px] font-semibold ${
+                        isToday ? 'text-white/80' : 'text-black/60'
+                      }`}
+                    >
+                      {formatShortDate(dateStr)}
+                    </span>
+                  </div>
                   <div
-                    key={dayLabel}
-                    className={`h-11 flex flex-col items-center justify-center border-r border-slate-200 ${
-                      isToday ? 'bg-slate-200/70' : ''
+                    className={`font-mono text-[10.5px] font-bold mt-0.5 ${
+                      isToday ? 'text-emerald-300' : 'text-blue-600'
                     }`}
                   >
-                    <span className="text-xs font-bold text-black">{dayLabel}</span>
-                    <span className="text-[10px] font-mono text-black/70">
-                      {dateStr.slice(5)}
-                    </span>
+                    순공 {formatMinShort(netSummary.byDay[dayIdx])}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 시간축 + 7일 컬럼 */}
+          <div
+            className="grid grid-cols-[56px_repeat(7,minmax(0,1fr))] relative select-none"
+            style={{ height: `${totalGridHeight}px` }}
+          >
+            {/* 좌측 시간 눈금 */}
+            <div className="relative border-r border-slate-200 bg-slate-50/50">
+              {hourMarks.slice(0, -1).map((h) => {
+                const topPx =
+                  ((h * 60 - TIMETABLE_START_MIN) / 60) * HOUR_HEIGHT;
+                return (
+                  <div
+                    key={h}
+                    className="absolute inset-x-0 px-1 text-right font-mono text-[10px] font-bold text-black/55 -translate-y-1.5"
+                    style={{ top: `${topPx}px` }}
+                  >
+                    {String(h).padStart(2, '0')}:00
                   </div>
                 );
               })}
-              <div className="h-11 flex flex-col items-center justify-center bg-slate-100 text-[11px] font-bold text-black">
-                <span>주간 합계</span>
-                <span className="text-[10px] font-normal text-black/70">순공 가능</span>
-              </div>
             </div>
 
-            {/* 시간표 바디 (세로 스크롤) */}
-            <div className="max-h-[620px] overflow-y-auto relative">
-              <div className="grid grid-cols-[56px_repeat(7,minmax(92px,1fr))_108px]">
-                {/* 좌측 시간 축 */}
-                <div
-                  className="relative border-r border-slate-300 bg-slate-50/70 select-none"
-                  style={{ height: `${TOTAL_GRID_HEIGHT}px` }}
-                >
-                  {HOUR_MARKS.slice(0, -1).map((minVal, idx) => (
-                    <div
-                      key={minVal}
-                      style={{ top: `${idx * 6 * PX_PER_10MIN}px`, height: `${6 * PX_PER_10MIN}px` }}
-                      className="absolute inset-x-0 border-t border-slate-300 first:border-t-0 flex items-start justify-end pr-1.5 pt-0.5"
-                    >
-                      <span className="font-mono text-[10px] font-semibold text-black">
-                        {minToAxisLabel(minVal)}
-                      </span>
-                    </div>
-                  ))}
-                  <div className="absolute bottom-0 inset-x-0 flex justify-end pr-1.5 pb-0.5">
-                    <span className="font-mono text-[10px] font-semibold text-black">02:00</span>
-                  </div>
-                </div>
+            {/* 월~일 컬럼 */}
+            {DAY_LABELS.map((label, dayIdx) => {
+              const dayBlocks = (weekData.blocks || []).filter(
+                (b) => b.dayOfWeek === dayIdx
+              );
+              const laidOut = layoutDayBlocks(dayBlocks);
 
-                {/* 7개 요일 컬럼 */}
-                {Array.from({ length: 7 }, (_, dayIdx) => {
-                  const blocks = laidOutByDay[dayIdx];
-                  return (
+              const preWakeHeight =
+                Math.max(0, weekData.wakeMin - TIMETABLE_START_MIN) *
+                (HOUR_HEIGHT / 60);
+              const postSleepTop =
+                Math.max(0, weekData.sleepMin - TIMETABLE_START_MIN) *
+                (HOUR_HEIGHT / 60);
+              const postSleepHeight = Math.max(
+                0,
+                totalGridHeight - postSleepTop
+              );
+
+              return (
+                <div
+                  key={label}
+                  className="relative border-r last:border-r-0 border-slate-200"
+                >
+                  {/* 시간 가로 눈금 + 빈 칸 클릭 시 추가 */}
+                  {hourMarks.slice(0, -1).map((h) => {
+                    const topPx =
+                      ((h * 60 - TIMETABLE_START_MIN) / 60) * HOUR_HEIGHT;
+                    return (
+                      <div
+                        key={h}
+                        onClick={() => openAddModal(dayIdx, h * 60)}
+                        className="absolute inset-x-0 border-b border-slate-100 hover:bg-slate-50/80 cursor-pointer"
+                        style={{ top: `${topPx}px`, height: `${HOUR_HEIGHT}px` }}
+                        title={`${label}요일 ${String(h).padStart(2, '0')}:00 일정 추가`}
+                      />
+                    );
+                  })}
+
+                  {/* 기상 전 음영 */}
+                  {preWakeHeight > 0 && (
                     <div
-                      key={dayIdx}
-                      className="relative border-r border-slate-200"
+                      className="absolute inset-x-0 top-0 bg-slate-200/55 pointer-events-none"
+                      style={{ height: `${preWakeHeight}px` }}
+                    />
+                  )}
+
+                  {/* 취침 후 음영 */}
+                  {postSleepHeight > 0 && (
+                    <div
+                      className="absolute inset-x-0 bg-slate-200/55 pointer-events-none"
                       style={{
-                        height: `${TOTAL_GRID_HEIGHT}px`,
-                        backgroundImage: `repeating-linear-gradient(to bottom, transparent 0px, transparent ${
-                          PX_PER_10MIN - 1
-                        }px, #e5e7eb ${PX_PER_10MIN - 1}px, #e5e7eb ${PX_PER_10MIN}px)`,
+                        top: `${postSleepTop}px`,
+                        height: `${postSleepHeight}px`,
                       }}
-                    >
-                      {/* 1시간 단위 굵은 구분선 */}
-                      {HOUR_MARKS.slice(1, -1).map((minVal) => (
-                        <div
-                          key={minVal}
-                          style={{
-                            top: `${((minVal - TIMETABLE_START_MIN) / 10) * PX_PER_10MIN}px`,
-                          }}
-                          className="absolute inset-x-0 border-t border-slate-300 pointer-events-none"
-                        />
-                      ))}
+                    />
+                  )}
 
-                      {/* 기상 전 수면 음영 */}
-                      {wakeTopPx > 0 && (
-                        <div
-                          style={{ top: 0, height: `${wakeTopPx}px` }}
-                          className="absolute inset-x-0 bg-slate-200/75 border-b border-black pointer-events-none flex items-end justify-center pb-0.5"
-                        >
-                          <span className="text-[9.5px] font-mono font-semibold text-black/70">
-                            기상 {minToTimeLabel(weekData.wakeMin)}
+                  {/* 일정 블록 */}
+                  {laidOut.map(({ block, colIdx, totalCols }) => {
+                    const clampedStart = Math.max(
+                      TIMETABLE_START_MIN,
+                      block.startMin
+                    );
+                    const clampedEnd = Math.min(
+                      TIMETABLE_END_MIN,
+                      block.endMin
+                    );
+                    if (clampedEnd <= clampedStart) return null;
+
+                    const topPx =
+                      ((clampedStart - TIMETABLE_START_MIN) / 60) * HOUR_HEIGHT;
+                    const heightPx = Math.max(
+                      20,
+                      ((clampedEnd - clampedStart) / 60) * HOUR_HEIGHT
+                    );
+                    const widthPct = 100 / totalCols;
+                    const leftPct = colIdx * widthPct;
+                    const styleObj = getBlockVisualStyle(block);
+
+                    return (
+                      <button
+                        key={block.id}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedBlock(block);
+                        }}
+                        style={{
+                          top: `${topPx + 1}px`,
+                          height: `${heightPx - 2}px`,
+                          left: `calc(${leftPct}% + 2px)`,
+                          width: `calc(${widthPct}% - 4px)`,
+                          ...styleObj,
+                        }}
+                        className="absolute z-10 rounded-lg border px-1.5 py-1 text-left overflow-hidden shadow-2xs hover:brightness-95 transition"
+                      >
+                        <div className="flex items-start justify-between gap-1">
+                          <span className="text-[11px] font-bold leading-tight line-clamp-2 break-all">
+                            {block.title}
                           </span>
+                          {block.recurringId && (
+                            <Repeat className="w-3 h-3 shrink-0 opacity-85 mt-0.5" />
+                          )}
                         </div>
-                      )}
-
-                      {/* 수면 이후 음영 */}
-                      {sleepTopPx < TOTAL_GRID_HEIGHT && (
-                        <div
-                          style={{
-                            top: `${sleepTopPx}px`,
-                            height: `${TOTAL_GRID_HEIGHT - sleepTopPx}px`,
-                          }}
-                          className="absolute inset-x-0 bg-slate-200/75 border-t border-black pointer-events-none flex items-start justify-center pt-0.5"
-                        >
-                          <span className="text-[9.5px] font-mono font-semibold text-black/70">
-                            수면 {minToTimeLabel(weekData.sleepMin)}
-                          </span>
-                        </div>
-                      )}
-
-                      {/* 블록 렌더링 (수업 / 이동시간 / 고정일정) */}
-                      {blocks.map((blk) => {
-                        const clampedStart = Math.max(TIMETABLE_START_MIN, blk.startMin);
-                        const clampedEnd = Math.min(TIMETABLE_END_MIN, blk.endMin);
-                        if (clampedEnd <= clampedStart) return null;
-
-                        const topPx = ((clampedStart - TIMETABLE_START_MIN) / 10) * PX_PER_10MIN;
-                        const heightPx = Math.max(
-                          16,
-                          ((clampedEnd - clampedStart) / 10) * PX_PER_10MIN
-                        );
-                        const widthPct = 100 / blk.totalCols;
-                        const leftPct = blk.col * widthPct;
-
-                        const sub =
-                          blk.type === 'class'
-                            ? state.subjects.find((s) => s.id === blk.subjectId)
-                            : null;
-                        const isTravel = blk.type === 'travel';
-                        const bgColor =
-                          blk.type === 'class'
-                            ? sub?.color || '#2563eb'
-                            : blk.type === 'fixed'
-                            ? blk.color || '#475569'
-                            : '#ffffff';
-
-                        return (
-                          <button
-                            key={blk.id}
-                            type="button"
-                            onClick={() => setSelectedBlock(blk)}
-                            style={{
-                              top: `${topPx}px`,
-                              height: `${heightPx}px`,
-                              left: `calc(${leftPct}% + 2px)`,
-                              width: `calc(${widthPct}% - 4px)`,
-                              ...(isTravel
-                                ? {
-                                    backgroundColor: '#f8fafc',
-                                    backgroundImage:
-                                      'repeating-linear-gradient(-45deg, #9ca3af 0px, #9ca3af 1px, transparent 1px, transparent 6px)',
-                                    border: '1px solid #94a3b8',
-                                  }
-                                : {
-                                    backgroundColor: bgColor,
-                                    border: '1px solid rgba(0,0,0,0.12)',
-                                  }),
-                            }}
-                            className={`absolute z-10 rounded-md px-1.5 py-1 text-left overflow-hidden shadow-2xs transition-opacity hover:opacity-90 flex flex-col justify-start ${
-                              isTravel ? 'text-black' : 'text-white'
-                            }`}
-                            title={`${blk.title} (${minToTimeLabel(blk.startMin)}~${minToTimeLabel(
-                              blk.endMin
-                            )})`}
-                          >
-                            <span
-                              className={`text-[10.5px] font-bold leading-tight line-clamp-2 ${
-                                isTravel ? 'bg-white/85 px-1 rounded-xs w-fit' : ''
-                              }`}
-                            >
-                              {blk.title}
-                            </span>
-                            {heightPx >= 32 && (
-                              <span
-                                className={`font-mono text-[9.5px] mt-0.5 ${
-                                  isTravel
-                                    ? 'bg-white/85 px-1 rounded-xs w-fit text-black/80'
-                                    : 'text-white/90'
-                                }`}
-                              >
-                                {minToTimeLabel(blk.startMin).replace('익일 ', '')}~
-                                {minToTimeLabel(blk.endMin).replace('익일 ', '')}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-
-                {/* 우측 주간 요약 안내 컬럼 */}
-                <div
-                  className="bg-slate-50/60 border-l border-slate-200 p-2.5 flex flex-col justify-between text-[11px] text-black"
-                  style={{ height: `${TOTAL_GRID_HEIGHT}px` }}
-                >
-                  <div className="space-y-2 sticky top-2">
-                    <div className="font-bold text-black border-b border-slate-200 pb-1">
-                      이번 주 요약
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-black/70">기상 ~ 수면</div>
-                      <div className="font-mono font-bold text-black">
-                        {formatMinShort(Math.max(0, weekData.sleepMin - weekData.wakeMin))}/일
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-black/70">등록 일정</div>
-                      <div className="font-mono font-bold text-black">
-                        {weekData.blocks.length}건
-                      </div>
-                    </div>
-                    <div className="pt-1 border-t border-slate-200">
-                      <div className="text-[10px] text-black/70">주간 최대 순공</div>
-                      <div className="font-mono font-bold text-black text-xs mt-0.5">
-                        {formatMinShort(weekSummary.totalMin)}
-                      </div>
-                    </div>
-                  </div>
+                        {heightPx >= 34 && (
+                          <div className="font-mono text-[9.5px] opacity-85 mt-0.5 truncate">
+                            {formatClockMin(block.startMin)}~
+                            {formatClockMin(block.endMin)}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
-              </div>
-            </div>
-
-            {/* 하단 요약 바: 요일별 최대 순공 가용시간 + 맨 오른쪽 주간 합계 */}
-            <div className="grid grid-cols-[56px_repeat(7,minmax(92px,1fr))_108px] border-t-2 border-black bg-slate-50">
-              <div className="py-2.5 px-1 flex flex-col items-center justify-center border-r border-slate-300 text-[10.5px] font-bold text-black text-center leading-tight">
-                <span>가용</span>
-                <span>순공</span>
-              </div>
-              {weekSummary.byDay.map((mins, idx) => (
-                <div
-                  key={idx}
-                  className="py-2.5 px-1.5 flex flex-col items-center justify-center border-r border-slate-200"
-                >
-                  <span className="text-[10px] text-black/70">{WEEKDAY_LABELS[idx]}요일</span>
-                  <span className="font-mono text-xs font-bold text-black mt-0.5">
-                    {formatMinShort(mins)}
-                  </span>
-                </div>
-              ))}
-              <div className="py-2.5 px-2 flex flex-col items-center justify-center bg-slate-900 text-white">
-                <span className="text-[10px] text-white/80 font-semibold">최대 순공 합계</span>
-                <span className="font-mono text-xs font-bold text-white mt-0.5">
-                  {formatMinShort(weekSummary.totalMin)}
-                </span>
-              </div>
-            </div>
+              );
+            })}
           </div>
         </div>
-      </section>
+      </div>
 
       {/* 일정 추가 모달 */}
       {showAddModal && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => setShowAddModal(false)}
+        >
           <form
-            onSubmit={handleSubmitBlock}
-            className="max-w-md w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3.5 shadow-xl text-xs text-black"
+            onSubmit={handleSubmitEvent}
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-md w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-4 shadow-xl text-xs text-black max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-black">시간표 일정 추가</h3>
+              <h3 className="text-sm font-black text-black">시간표 일정 추가</h3>
               <button
                 type="button"
                 onClick={() => setShowAddModal(false)}
-                className="p-1 rounded-lg hover:bg-slate-100 text-black"
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-black/60"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* 유형 선택 */}
-            <div className="grid grid-cols-3 gap-1.5">
-              {[
-                { key: 'class', label: '수업' },
-                { key: 'travel', label: '이동 시간' },
-                { key: 'fixed', label: '고정 일정' },
-              ].map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() =>
-                    setForm((f) => ({
-                      ...f,
-                      type: opt.key,
-                      title: opt.key === 'travel' && !f.title ? '이동 시간' : f.title,
-                    }))
-                  }
-                  className={`h-9 rounded-xl border font-bold transition-colors ${
-                    form.type === opt.key
-                      ? 'bg-slate-900 text-white border-slate-900'
-                      : 'bg-white text-black border-slate-300 hover:bg-slate-50'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            {/* 요일 & 시간 */}
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="block text-[11px] font-semibold text-black mb-1">요일</label>
-                <select
-                  value={form.dayOfWeek}
-                  onChange={(e) => setForm((f) => ({ ...f, dayOfWeek: Number(e.target.value) }))}
-                  className="w-full h-9 px-2 rounded-xl border border-slate-300 bg-white font-semibold text-black"
-                >
-                  {WEEKDAY_LABELS.map((d, i) => (
-                    <option key={d} value={i}>
-                      {d}요일 ({weekDates[i].slice(5)})
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-black mb-1">시작 시간</label>
-                <select
-                  value={form.startMin}
-                  onChange={(e) => setForm((f) => ({ ...f, startMin: Number(e.target.value) }))}
-                  className="w-full h-9 px-2 rounded-xl border border-slate-300 bg-white font-mono text-black"
-                >
-                  {TIME_OPTIONS.slice(0, -1).map((m) => (
-                    <option key={m} value={m}>
-                      {minToTimeLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-black mb-1">종료 시간</label>
-                <select
-                  value={form.endMin}
-                  onChange={(e) => setForm((f) => ({ ...f, endMin: Number(e.target.value) }))}
-                  className="w-full h-9 px-2 rounded-xl border border-slate-300 bg-white font-mono text-black"
-                >
-                  {TIME_OPTIONS.filter((m) => m > form.startMin).map((m) => (
-                    <option key={m} value={m}>
-                      {minToTimeLabel(m)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            {/* 유형별 세부 입력 */}
-            {form.type === 'class' && (
-              <div className="space-y-2.5">
-                <div>
-                  <label className="block text-[11px] font-semibold text-black mb-1">
-                    과목 (과목 색상 자동 적용)
-                  </label>
-                  <select
-                    value={form.subjectId}
-                    onChange={(e) => setForm((f) => ({ ...f, subjectId: e.target.value }))}
-                    className="w-full h-9 px-2.5 rounded-xl border border-slate-300 bg-white font-semibold text-black"
+            {/* 1. 유형 선택: 수업 / 이동 시간 / 고정 일정 / 학교 */}
+            <div className="grid grid-cols-4 gap-1.5 bg-slate-100 p-1 rounded-xl">
+              {EVENT_TYPE_TABS.map(({ key, label, icon: Icon }) => {
+                const active = eventType === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => {
+                      setEventType(key);
+                      setDeletableColorHex('');
+                      setFormError('');
+                    }}
+                    className={`py-2 px-1 rounded-lg font-bold flex flex-col items-center justify-center gap-1 transition-colors ${
+                      active
+                        ? 'bg-slate-900 text-white shadow-2xs'
+                        : 'text-black/70 hover:text-black'
+                    }`}
                   >
-                    {state.subjects.map((sub) => (
-                      <option key={sub.id} value={sub.id}>
-                        {sub.name}
-                      </option>
-                    ))}
-                  </select>
+                    <Icon className="w-3.5 h-3.5" />
+                    <span className="text-[11px]">{label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* 2. 과목 선택 (수업일 때만) */}
+            {eventType === 'class' && (
+              <div className="space-y-1.5">
+                <label className="font-bold text-black">과목</label>
+                <div className="flex flex-wrap gap-1.5">
+                  {state.subjects.map((sub) => {
+                    const active = sub.id === subjectId;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setSubjectId(sub.id)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl font-bold border transition-colors ${
+                          active
+                            ? 'border-black bg-slate-900 text-white'
+                            : 'border-slate-300 bg-white text-black hover:bg-slate-50'
+                        }`}
+                      >
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: sub.color }}
+                        />
+                        <span>{sub.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 3. 제목 입력 */}
+            <div className="space-y-1.5">
+              <label className="font-bold text-black">일정 이름</label>
+              <input
+                type="text"
+                placeholder={
+                  eventType === 'class'
+                    ? '예: 이동준 시즌1, 김동욱 일 클래스'
+                    : eventType === 'commute'
+                    ? '예: 학원 이동 (비워두면 이동 시간)'
+                    : eventType === 'school'
+                    ? '예: 학교 정규수업 (비워두면 학교)'
+                    : '예: 식사, 운동, 과외'
+                }
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
+              />
+            </div>
+
+            {/* 4. 요일 선택 */}
+            <div className="space-y-1.5">
+              <label className="font-bold text-black">
+                {eventType === 'class' ? '요일 선택' : '요일 선택 (복수 선택 가능)'}
+              </label>
+
+              {eventType === 'class' ? (
+                <div className="grid grid-cols-7 gap-1">
+                  {DAY_LABELS.map((d, idx) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setSingleDay(idx)}
+                      className={`h-9 rounded-xl font-bold border transition-colors ${
+                        singleDay === idx
+                          ? 'border-black bg-slate-900 text-white'
+                          : 'border-slate-300 bg-white text-black hover:bg-slate-50'
+                      }`}
+                    >
+                      {d}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-7 gap-1 rounded-xl border border-slate-300 bg-slate-50 p-2">
+                  {DAY_LABELS.map((d, idx) => {
+                    const checked = multiDays.includes(idx);
+                    return (
+                      <label
+                        key={d}
+                        className="flex flex-col items-center gap-1.5 py-1 rounded-lg hover:bg-white cursor-pointer select-none"
+                      >
+                        <span className="font-bold text-xs text-black">{d}</span>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleMultiDay(idx)}
+                          className="w-4 h-4 accent-slate-900 cursor-pointer"
+                        />
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* 5. 시작 / 종료 시간 */}
+            <div className="space-y-1.5">
+              <label className="font-bold text-black">시간</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <TimeSplitSelect
+                  valueMin={startMin}
+                  onChangeMin={(val) => {
+                    setStartMin(val);
+                    if (endMin <= val) {
+                      setEndMin(Math.min(TIMETABLE_END_MIN, val + 60));
+                    }
+                  }}
+                  minAllowed={TIMETABLE_START_MIN}
+                  maxAllowed={TIMETABLE_END_MIN - 5}
+                />
+                <span className="font-bold text-black/50">~</span>
+                <TimeSplitSelect
+                  valueMin={endMin}
+                  onChangeMin={setEndMin}
+                  minAllowed={Math.min(TIMETABLE_END_MIN, startMin + 5)}
+                  maxAllowed={TIMETABLE_END_MIN}
+                />
+              </div>
+            </div>
+
+            {/* 6. 색상 선택 & 즐겨찾기 (고정 일정 · 학교) */}
+            {(eventType === 'fixed' || eventType === 'school') && (
+              <div className="space-y-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-black">블록 색상</span>
+                  <span className="text-[10.5px] text-black/55">
+                    즐겨찾기 색상을 꾹 누르면 삭제 가능
+                  </span>
                 </div>
 
-                <label className="flex items-center gap-2 text-[11px] font-semibold text-black cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={form.makeRecurring}
-                    onChange={(e) => setForm((f) => ({ ...f, makeRecurring: e.target.checked }))}
-                    className="rounded border-slate-400"
-                  />
-                  <span>앞으로 매주 고정 수업으로도 등록하기</span>
-                </label>
+                {/* 즐겨찾기 색상 팔레트 */}
+                <div className="flex flex-wrap items-center gap-2">
+                  {favoriteColors.map((hex) => {
+                    const isSelected =
+                      String(selectedColor).toLowerCase() ===
+                      String(hex).toLowerCase();
+                    const isDeletable =
+                      String(deletableColorHex).toLowerCase() ===
+                      String(hex).toLowerCase();
 
-                {form.makeRecurring && (
-                  <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200">
-                    <div>
-                      <label className="block text-[10.5px] font-semibold text-black mb-1">
-                        반복 시작일
-                      </label>
-                      <input
-                        type="date"
-                        value={form.recurringStartDate}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, recurringStartDate: e.target.value }))
-                        }
-                        className="w-full h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs text-black"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10.5px] font-semibold text-black mb-1">
-                        반복 종료일
-                      </label>
-                      <input
-                        type="date"
-                        value={form.recurringEndDate}
-                        onChange={(e) =>
-                          setForm((f) => ({ ...f, recurringEndDate: e.target.value }))
-                        }
-                        className="w-full h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs text-black"
-                      />
-                    </div>
+                    return (
+                      <div key={hex} className="relative">
+                        <button
+                          type="button"
+                          onMouseDown={() => handleColorPressStart(hex)}
+                          onMouseUp={handleColorPressEnd}
+                          onMouseLeave={handleColorPressEnd}
+                          onTouchStart={() => handleColorPressStart(hex)}
+                          onTouchEnd={handleColorPressEnd}
+                          onTouchCancel={handleColorPressEnd}
+                          onTouchMove={handleColorPressEnd}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setDeletableColorHex(hex);
+                          }}
+                          onClick={() => handleColorClick(hex)}
+                          style={{ backgroundColor: hex }}
+                          className={`w-7 h-7 rounded-full border-2 transition-transform select-none ${
+                            isSelected
+                              ? 'border-black scale-110 ring-2 ring-slate-900/20'
+                              : 'border-white shadow-xs hover:scale-105'
+                          }`}
+                          title={`${hex} (꾹 눌러서 삭제)`}
+                        />
+
+                        {isDeletable && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleRemoveFavorite(e, hex)}
+                            className="absolute -top-1.5 -right-1.5 w-4.5 h-4.5 rounded-full bg-rose-600 text-white flex items-center justify-center shadow hover:bg-rose-700"
+                            title="즐겨찾기에서 삭제"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* 새 색상 선택 컬러 피커 */}
+                  <label
+                    className="inline-flex items-center gap-1.5 h-7 px-2 rounded-full border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                    title="직접 색상 선택 (일정 추가 시 즐겨찾기 자동 등록)"
+                  >
+                    <input
+                      type="color"
+                      value={selectedColor}
+                      onChange={(e) => {
+                        setSelectedColor(e.target.value);
+                        setDeletableColorHex('');
+                      }}
+                      className="w-4 h-4 p-0 border-0 bg-transparent cursor-pointer"
+                    />
+                    <span className="text-[11px] font-bold text-black">직접 선택</span>
+                  </label>
+                </div>
+
+                {isCustomColorNotInFavorites && (
+                  <div className="flex items-center justify-between gap-2 pt-1 text-[11px] text-black/70">
+                    <span>일정을 추가하면 이 색상이 즐겨찾기에 자동 등록됩니다.</span>
+                    <button
+                      type="button"
+                      onClick={() => onAddFavoriteEventColor(selectedColor)}
+                      className="px-2 py-0.5 rounded-lg border border-slate-300 bg-white font-bold text-black hover:bg-slate-100 shrink-0"
+                    >
+                      지금 저장
+                    </button>
                   </div>
                 )}
               </div>
             )}
 
-            {form.type === 'fixed' && (
-              <div>
-                <label className="block text-[11px] font-semibold text-black mb-1.5">
-                  일정 색상 선택
-                </label>
-                <div className="flex flex-wrap items-center gap-2">
-                  {FIXED_EVENT_COLORS.map((hex) => (
-                    <button
-                      key={hex}
-                      type="button"
-                      onClick={() => setForm((f) => ({ ...f, color: hex }))}
-                      style={{ backgroundColor: hex }}
-                      className={`w-7 h-7 rounded-full border-2 transition-transform ${
-                        form.color === hex ? 'border-black scale-110' : 'border-transparent'
-                      }`}
-                    />
-                  ))}
-                  <input
-                    type="color"
-                    value={form.color}
-                    onChange={(e) => setForm((f) => ({ ...f, color: e.target.value }))}
-                    className="w-7 h-7 rounded cursor-pointer border border-slate-300"
-                    title="직접 색상 선택"
-                  />
-                </div>
-              </div>
-            )}
+            {/* 7. 매주 반복 설정 (수업 · 이동 시간 · 고정 일정 · 학교 공통) */}
+            <div className="space-y-2.5 p-3 rounded-xl bg-slate-50 border border-slate-200">
+              <label className="inline-flex items-center gap-2 font-bold text-black cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={isRecurring}
+                  onChange={(e) => setIsRecurring(e.target.checked)}
+                  className="w-4 h-4 accent-slate-900"
+                />
+                <span>매주 반복</span>
+              </label>
 
-            <div>
-              <label className="block text-[11px] font-semibold text-black mb-1">일정 이름</label>
-              <input
-                type="text"
-                placeholder={
-                  form.type === 'class'
-                    ? '예: 통합사회 시즌1 현강'
-                    : form.type === 'travel'
-                    ? '예: 학원 이동'
-                    : '예: 점심 식사 / 병원'
-                }
-                value={form.title}
-                onChange={(e) => setForm((f) => ({ ...f, title: e.target.value }))}
-                className="w-full h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
-              />
+              {isRecurring && (
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-black/70">
+                      반복 시작일
+                    </label>
+                    <input
+                      type="date"
+                      value={repeatStartDate}
+                      onChange={(e) => setRepeatStartDate(e.target.value)}
+                      className="w-full h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-[11px] text-black"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold text-black/70">
+                      반복 종료일 (선택)
+                    </label>
+                    <input
+                      type="date"
+                      value={repeatEndDate}
+                      onChange={(e) => setRepeatEndDate(e.target.value)}
+                      className="w-full h-8 px-2 rounded-lg border border-slate-300 bg-white font-mono text-[11px] text-black"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
+
+            {formError && (
+              <div className="text-xs font-semibold text-rose-600">{formError}</div>
+            )}
 
             <div className="flex justify-end gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => setShowAddModal(false)}
-                className="h-9 px-3.5 rounded-xl border border-slate-300 text-black font-semibold"
+                className="h-9 px-3.5 rounded-xl border border-slate-300 font-semibold text-black"
               >
                 취소
               </button>
               <button
                 type="submit"
-                className="h-9 px-4 rounded-xl bg-slate-900 text-white font-semibold hover:bg-slate-800"
+                className="h-9 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold"
               >
-                추가
+                일정 추가
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* 블록 상세 / 삭제 모달 */}
+      {/* 블록 클릭 상세 · 삭제 모달 */}
       {selectedBlock && (
-        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="max-w-xs w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3 shadow-xl text-xs text-black">
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => setSelectedBlock(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-sm w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-4 shadow-xl text-xs text-black"
+          >
             <div className="flex items-start justify-between gap-2">
-              <div>
-                <div className="text-[11px] font-semibold text-black/60">
-                  {WEEKDAY_LABELS[selectedBlock.dayOfWeek]}요일 ·{' '}
-                  {selectedBlock.type === 'class'
-                    ? '수업'
-                    : selectedBlock.type === 'travel'
-                    ? '이동 시간'
-                    : '고정 일정'}
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-[10.5px] font-bold text-black">
+                    {getEventTypeLabel(selectedBlock.type)}
+                  </span>
+                  {selectedBlock.recurringId && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-900 text-white text-[10.5px] font-bold">
+                      <Repeat className="w-3 h-3" />
+                      매주 반복
+                    </span>
+                  )}
                 </div>
-                <div className="text-sm font-bold text-black mt-0.5">{selectedBlock.title}</div>
+                <h3 className="text-sm font-black text-black break-words">
+                  {selectedBlock.title}
+                </h3>
+                <div className="font-mono text-xs text-black/70">
+                  {DAY_LABELS[selectedBlock.dayOfWeek]}요일 (
+                  {weekDates[selectedBlock.dayOfWeek]}) ·{' '}
+                  {formatClockMin(selectedBlock.startMin)} ~{' '}
+                  {formatClockMin(selectedBlock.endMin)}
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedBlock(null)}
-                className="p-1 rounded-lg hover:bg-slate-100 text-black"
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-black/60"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="font-mono text-xs font-semibold text-black bg-slate-50 border border-slate-200 rounded-xl px-3 py-2">
-              {minToTimeLabel(selectedBlock.startMin)} ~ {minToTimeLabel(selectedBlock.endMin)} (
-              {formatMinShort(selectedBlock.endMin - selectedBlock.startMin)})
-            </div>
-
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setSelectedBlock(null)}
-                className="h-8 px-3 rounded-lg border border-slate-300 text-black font-semibold"
-              >
-                닫기
-              </button>
-              <button
-                type="button"
-                onClick={() => handleDeleteBlock(selectedBlock.id)}
-                className="h-8 inline-flex items-center gap-1 px-3 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>이 주에서 삭제</span>
-              </button>
-            </div>
+            {selectedBlock.recurringId ? (
+              <div className="space-y-2 pt-1">
+                <p className="text-[11px] text-black/65 leading-relaxed">
+                  여러 요일을 함께 등록한 일정이라도, 선택한{' '}
+                  <span className="font-bold text-black">
+                    {DAY_LABELS[selectedBlock.dayOfWeek]}요일 블록
+                  </span>
+                  만 개별 삭제됩니다.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleDeleteBlockThisWeekOnly}
+                  className="w-full h-9 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 font-bold text-black inline-flex items-center justify-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>이 주에서만 삭제</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelBlockRecurringFromThisWeek}
+                  className="w-full h-9 px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center justify-center gap-1.5"
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                  <span>이번 주부터 매주 반복 취소</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedBlock(null)}
+                  className="h-9 px-3.5 rounded-xl border border-slate-300 font-semibold text-black"
+                >
+                  닫기
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteBlockThisWeekOnly}
+                  className="h-9 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold inline-flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>삭제</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

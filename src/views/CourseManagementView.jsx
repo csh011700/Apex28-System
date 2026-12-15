@@ -406,15 +406,6 @@ export default function CourseManagementView({
                     }`}
                   >
                     <span>{getCourseDisplayLabel(crs)}</span>
-                    <span
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                        crs.deliveryType === 'online'
-                          ? 'bg-indigo-100 text-indigo-800'
-                          : 'bg-emerald-100 text-emerald-800'
-                      }`}
-                    >
-                      {crs.deliveryType === 'online' ? '인강' : '현강'}
-                    </span>
                   </button>
                 );
               })}

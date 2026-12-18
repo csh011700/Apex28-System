@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Plus,
   Play,
+  Clock,
   Trash2,
   CheckCircle2,
   Circle,
@@ -22,6 +23,7 @@ import {
   evaluateStageProgress,
   getCourseDisplayLabel,
   getCourseLessonsForTrack,
+  getLessonDurationMin,
   getLessonRangeForTextbook,
   getNextMainTextbookReviewTarget,
   getDateMaxNetStudySec,
@@ -29,20 +31,40 @@ import {
 
 const SUBJECT_SORT_ORDER = ['sub_math', 'sub_kor', 'sub_eng', 'sub_sci', 'sub_soc'];
 
+function formatClockSec(totalSec) {
+  const safe = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
 function getTaskCategoryRank(task, textbookMap) {
   // 0: 강좌 수업 진도
-  if (task.studyType === '수업' && task.courseId && task.lessonId && !task.textbookId) {
+  if (
+    (task.studyType === '수업' || task.studyType === '인강') &&
+    task.courseId &&
+    task.lessonId &&
+    !task.textbookId
+  ) {
     return 0;
   }
-  // 1: 본교재 복습, 2: 부교재
+  // 1: 본교재 예습·복습, 2: 부교재
   if (task.textbookId) {
     const tb = textbookMap.get(task.textbookId);
-    if ((tb && tb.role !== 'sub') || (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0)) {
+    if (
+      (tb && tb.role !== 'sub') ||
+      (typeof task.prepRoundIndex === 'number' && task.prepRoundIndex >= 0) ||
+      (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0)
+    ) {
       return 1;
     }
     return 2;
   }
-  if (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0) {
+  if (
+    (typeof task.prepRoundIndex === 'number' && task.prepRoundIndex >= 0) ||
+    (typeof task.reviewRoundIndex === 'number' && task.reviewRoundIndex >= 0)
+  ) {
     return 1;
   }
   if (task.checklistItemId || (task.rangeStart > 0 && task.rangeEnd > 0)) {
@@ -55,6 +77,7 @@ function getTaskCategoryRank(task, textbookMap) {
 export default function TodayTasksView({
   state,
   activeTimer,
+  pausedTaskIds = [],
   onAddTask,
   onToggleTask,
   onDeleteTask,
@@ -157,12 +180,29 @@ export default function TodayTasksView({
     }
   }, [currentFormTextbook, tbStage, currentSubChecklist]);
 
+  const courseMap = useMemo(
+    () => new Map(state.courses.map((c) => [c.id, c])),
+    [state.courses]
+  );
+
   const textbookMap = useMemo(
     () => new Map(state.textbooks.map((tb) => [tb.id, tb])),
     [state.textbooks]
   );
 
-  // 선택한 날짜의 할 일 (수학→국어→영어→통합과학→통합사회, 과목 내 수업→본교재 복습→부교재→자유)
+  // 할 일별 누적 측정 시간 합산 (studySessions 기준)
+  const taskMeasuredSecMap = useMemo(() => {
+    const map = new Map();
+    for (const s of state.studySessions || []) {
+      if (!s.taskId) continue;
+      const dur = Number(s.durationSec) || 0;
+      if (dur <= 0) continue;
+      map.set(s.taskId, (map.get(s.taskId) || 0) + dur);
+    }
+    return map;
+  }, [state.studySessions]);
+
+  // 선택한 날짜의 할 일 (수학→국어→영어→통합과학→통합사회, 과목 내 수업→본교재 예습/복습→부교재→자유)
   const dateTasks = useMemo(() => {
     const getSubjectRank = (subjectId) => {
       const fixedIdx = SUBJECT_SORT_ORDER.indexOf(subjectId);
@@ -272,20 +312,33 @@ export default function TodayTasksView({
       if (currentFormTextbook.role !== 'sub') {
         const crs = state.courses.find((c) => c.id === currentFormTextbook.courseId);
         if (!currentMainNextTarget || !crs) return;
-        const { lesson, roundIndex, roundNumber } = currentMainNextTarget;
+        const { lesson, kind, roundIndex, roundNumber } = currentMainNextTarget;
         const u = crs.deliveryType === 'online' ? '강' : '차시';
         const matchedRange = getLessonRangeForTextbook(lesson, currentFormTextbook);
         const rangePart = matchedRange ? ` (${matchedRange})` : '';
-        onAddTask({
-          date: selectedDate,
-          subjectId: formSubjectId,
-          courseId: crs.id,
-          textbookId: currentFormTextbook.id,
-          lessonId: lesson.id,
-          reviewRoundIndex: roundIndex,
-          studyType: '복습',
-          title: `[복습${roundNumber}] ${currentFormTextbook.title} · ${lesson.number}${u}${rangePart}`,
-        });
+        if (kind === 'prep') {
+          onAddTask({
+            date: selectedDate,
+            subjectId: formSubjectId,
+            courseId: crs.id,
+            textbookId: currentFormTextbook.id,
+            lessonId: lesson.id,
+            prepRoundIndex: roundIndex,
+            studyType: '예습',
+            title: `[예습${roundNumber}] ${currentFormTextbook.title} · ${lesson.number}${u}${rangePart}`,
+          });
+        } else {
+          onAddTask({
+            date: selectedDate,
+            subjectId: formSubjectId,
+            courseId: crs.id,
+            textbookId: currentFormTextbook.id,
+            lessonId: lesson.id,
+            reviewRoundIndex: roundIndex,
+            studyType: '복습',
+            title: `[복습${roundNumber}] ${currentFormTextbook.title} · ${lesson.number}${u}${rangePart}`,
+          });
+        }
         return;
       }
 
@@ -588,10 +641,12 @@ export default function TodayTasksView({
                 >
                   {activeFormCourseLessons.map((les) => {
                     const u = currentFormCourse?.deliveryType === 'online' ? '강' : '차시';
+                    const durMin = getLessonDurationMin(currentFormCourse, les);
                     return (
                       <option key={les.id} value={les.id}>
                         {les.number}
                         {u} {les.title ? `· ${les.title}` : ''}{' '}
+                        {durMin > 0 ? `[${formatMinShort(durMin)}]` : ''}{' '}
                         {les.textbookRange ? `(${les.textbookRange})` : ''}{' '}
                         {les.completed ? '[완료]' : ''}
                       </option>
@@ -645,7 +700,9 @@ export default function TodayTasksView({
                             currentMainNextTarget.lesson,
                             currentFormTextbook
                           );
-                          return `자동 추천: ${currentMainNextTarget.lesson.number}${u} · 복습${
+                          const kindLabel =
+                            currentMainNextTarget.kind === 'prep' ? '예습' : '복습';
+                          return `자동 추천: ${currentMainNextTarget.lesson.number}${u} · ${kindLabel}${
                             currentMainNextTarget.roundNumber
                           }회차${r ? ` (${r})` : ''}`;
                         })()
@@ -659,7 +716,11 @@ export default function TodayTasksView({
                       className="h-9 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold inline-flex items-center gap-1"
                     >
                       <Plus className="w-3.5 h-3.5" />
-                      <span>복습 할 일 추가</span>
+                      <span>
+                        {currentMainNextTarget?.kind === 'prep'
+                          ? '예습 할 일 추가'
+                          : '복습 할 일 추가'}
+                      </span>
                     </button>
                   </>
                 ) : (
@@ -813,12 +874,33 @@ export default function TodayTasksView({
         ) : (
           visibleTasks.map((task) => {
             const sub = state.subjects.find((s) => s.id === task.subjectId);
-            const isTimerRunningForThis = activeTimer?.taskId === task.id;
+            const isTimerActiveForThis = activeTimer?.taskId === task.id;
+            const recordedSec = taskMeasuredSecMap.get(task.id) || 0;
+            const isResumable =
+              !isTimerActiveForThis &&
+              (recordedSec > 0 || pausedTaskIds.includes(task.id));
+
+            const isLinkedClassTask =
+              (task.studyType === '수업' || task.studyType === '인강') &&
+              Boolean(task.courseId && task.lessonId);
+            const linkedCourse = isLinkedClassTask
+              ? courseMap.get(task.courseId) || null
+              : null;
+            const linkedLesson = linkedCourse
+              ? getCourseLessonsForTrack(
+                  linkedCourse,
+                  task.mathTrack === 'prob' ? 'prob' : 'shared'
+                ).find((l) => l.id === task.lessonId) || null
+              : null;
+            const classDurationMin = isLinkedClassTask
+              ? getLessonDurationMin(linkedCourse, linkedLesson)
+              : 0;
+
             return (
               <div
                 key={task.id}
                 className={`rounded-2xl border bg-white p-3.5 flex items-center justify-between gap-3 transition-colors ${
-                  task.completed ? 'border-slate-200 opacity-65' : 'border-slate-300'
+                  task.completed ? 'border-slate-200 opacity-75' : 'border-slate-300'
                 }`}
               >
                 <div className="flex items-start gap-3 min-w-0 flex-1">
@@ -862,7 +944,39 @@ export default function TodayTasksView({
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {!task.completed && (
+                  {isLinkedClassTask ? (
+                    <span
+                      className="h-8 inline-flex items-center gap-1 px-2.5 rounded-xl bg-slate-100 border border-slate-200 text-slate-500 text-xs font-semibold"
+                      title={
+                        classDurationMin > 0
+                          ? task.completed
+                            ? '수업시간에 자동 반영된 러닝타임'
+                            : '완료 체크 시 수업시간에 자동 합산됩니다'
+                          : '강좌 관리에서 수업 시간을 설정해 주세요'
+                      }
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>
+                        {task.completed && recordedSec > 0
+                          ? formatDurationShort(recordedSec)
+                          : classDurationMin > 0
+                          ? formatMinShort(classDurationMin)
+                          : '시간 미설정'}
+                      </span>
+                    </span>
+                  ) : task.completed ? (
+                    <span
+                      className={`h-8 inline-flex items-center gap-1 px-2.5 rounded-xl border font-mono text-xs font-bold ${
+                        recordedSec > 0
+                          ? 'bg-slate-50 border-slate-300 text-black'
+                          : 'bg-slate-50/60 border-slate-200 text-black/40'
+                      }`}
+                      title="해당 할 일의 총 측정 시간"
+                    >
+                      <Clock className="w-3.5 h-3.5" />
+                      <span>{formatClockSec(recordedSec)}</span>
+                    </span>
+                  ) : (
                     <button
                       type="button"
                       onClick={() =>
@@ -875,13 +989,21 @@ export default function TodayTasksView({
                         })
                       }
                       className={`h-8 inline-flex items-center gap-1 px-2.5 rounded-xl text-xs font-semibold transition-colors ${
-                        isTimerRunningForThis
+                        isTimerActiveForThis
                           ? 'bg-emerald-600 text-white'
+                          : isResumable
+                          ? 'bg-slate-900 hover:bg-slate-800 text-white'
                           : 'bg-slate-100 hover:bg-slate-200 text-black'
                       }`}
                     >
                       <Play className="w-3.5 h-3.5" />
-                      <span>{isTimerRunningForThis ? '측정중' : '타이머'}</span>
+                      <span>
+                        {isTimerActiveForThis
+                          ? '측정중'
+                          : isResumable
+                          ? '재개'
+                          : '타이머'}
+                      </span>
                     </button>
                   )}
                   <button

@@ -3,7 +3,7 @@ export const TIMER_KEY = 'apex28_active_timer_v1';
 
 export const MATH_SUB_SUBJECTS = ['대수', '미적분Ⅰ', '확통'];
 export const UNIT_TYPES = ['쪽', '문항', '단원', '회', '강'];
-export const STUDY_TYPES = ['수업', '인강', '복습', '문제풀이', '자유'];
+export const STUDY_TYPES = ['수업', '인강', '예습', '복습', '문제풀이', '자유'];
 
 export const WEEKDAY_LABELS = ['월', '화', '수', '목', '금', '토', '일'];
 export const TIMETABLE_START_MIN = 6 * 60; // 06:00 (360)
@@ -41,6 +41,11 @@ export const ROADMAP_MONTHS = [
 export function getDefaultReviewRounds(subjectId) {
   if (subjectId === 'sub_math') return 5;
   return 3;
+}
+
+export function getDefaultPrepRounds(subjectId) {
+  if (subjectId === 'sub_kor') return 1;
+  return 0;
 }
 
 export function getKstToday() {

@@ -14,6 +14,7 @@ import {
   getKstToday,
   safePct,
   getDefaultReviewRounds,
+  formatMinShort,
   uid,
 } from '../utils/constants';
 import {
@@ -21,12 +22,12 @@ import {
   getCourseLessonHeaderTitle,
   getCourseLessonsForTrack,
   getLessonRangeForTextbook,
-  getNormalizedLessonReviews,
   evaluateTextbookProgress,
   isProbTrackTextbook,
 } from '../utils/progressEngine';
 
 const MATH_SUB_TABS = ['대수', '미적분Ⅰ', '확통'];
+const ONLINE_DURATION_OPTIONS = Array.from({ length: 36 }, (_, i) => (i + 1) * 5); // 5분 ~ 3시간
 
 export default function CourseManagementView({
   state,
@@ -148,7 +149,6 @@ export default function CourseManagementView({
     const mains = linkedTextbooks.filter((tb) => tb.role !== 'sub');
     if (mains.length > 0) return mains[0];
     if (!selectedCourse) return null;
-    // 현재 트랙과 맞는 본교재 fallback
     return (
       state.textbooks.find((tb) => {
         if (tb.courseId !== selectedCourse.id || tb.role === 'sub') return false;
@@ -163,6 +163,11 @@ export default function CourseManagementView({
     safePct(completedLessonsCount, activeLessons.length)
   );
   const unitLabel = selectedCourse?.deliveryType === 'online' ? '강' : '차시';
+
+  // 현강 1차시 기본 수업 시간 (분 → 시/분 분리)
+  const courseLessonDurMin = Math.max(0, Number(selectedCourse?.lessonDurationMin) || 0);
+  const courseLessonDurH = Math.floor(courseLessonDurMin / 60);
+  const courseLessonDurM = courseLessonDurMin % 60;
 
   // --- 차시 업데이트 헬퍼 ---
   const commitLessons = (nextLessons) => {
@@ -198,6 +203,14 @@ export default function CourseManagementView({
     commitLessons(next);
   };
 
+  const handleLessonDurationChange = (lessonId, durationMin) => {
+    const safeMin = Math.max(0, Math.floor(Number(durationMin) || 0));
+    const next = activeLessons.map((les) =>
+      les.id === lessonId ? { ...les, durationMin: safeMin } : les
+    );
+    commitLessons(next);
+  };
+
   const handleLessonRangeChange = (lessonId, rangeText) => {
     const next = activeLessons.map((les) => {
       if (les.id !== lessonId) return les;
@@ -227,6 +240,7 @@ export default function CourseManagementView({
       completedAt: '',
       textbookRange: '',
       rangesByTextbook: {},
+      durationMin: 0,
     };
     commitLessons([...activeLessons, newLesson]);
   };
@@ -510,6 +524,46 @@ export default function CourseManagementView({
                   >
                     {selectedCourse.deliveryType === 'online' ? '인강' : '현강'}
                   </button>
+
+                  {/* 현강 1차시 수업 시간 입력 */}
+                  {selectedCourse.deliveryType !== 'online' && (
+                    <div
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-300 bg-slate-50 text-[11px] text-black"
+                      title="한 차시당 수업 시간"
+                    >
+                      <span className="text-black/60 font-semibold">1차시</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="12"
+                        placeholder="0"
+                        value={courseLessonDurH || ''}
+                        onChange={(e) => {
+                          const h = Math.max(0, Math.min(12, parseInt(e.target.value, 10) || 0));
+                          onUpdateCourse(selectedCourse.id, {
+                            lessonDurationMin: h * 60 + courseLessonDurM,
+                          });
+                        }}
+                        className="w-8 h-5 px-1 rounded border border-slate-300 bg-white font-mono text-[11px] font-bold text-center text-black focus:border-black focus:outline-none"
+                      />
+                      <span className="font-semibold">시간</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max="59"
+                        placeholder="0"
+                        value={courseLessonDurM || ''}
+                        onChange={(e) => {
+                          const m = Math.max(0, Math.min(59, parseInt(e.target.value, 10) || 0));
+                          onUpdateCourse(selectedCourse.id, {
+                            lessonDurationMin: courseLessonDurH * 60 + m,
+                          });
+                        }}
+                        className="w-9 h-5 px-1 rounded border border-slate-300 bg-white font-mono text-[11px] font-bold text-center text-black focus:border-black focus:outline-none"
+                      />
+                      <span className="font-semibold">분</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-xs text-black/70">
@@ -725,16 +779,12 @@ export default function CourseManagementView({
                   const rangeValue = activeMainTextbook
                     ? getLessonRangeForTextbook(les, activeMainTextbook)
                     : les.textbookRange || '';
-
-                  const reviewArr = activeMainTextbook
-                    ? getNormalizedLessonReviews(activeMainTextbook, les.id)
-                    : [];
-                  const reviewDone = reviewArr.filter((r) => r.completed).length;
+                  const lessonDurMin = Math.max(0, Number(les.durationMin) || 0);
 
                   return (
                     <div
                       key={les.id}
-                      className={`px-3.5 py-2.5 flex flex-wrap sm:flex-nowrap items-center gap-2 transition-colors ${
+                      className={`px-2.5 sm:px-3.5 py-2 flex flex-nowrap items-center gap-1.5 sm:gap-2 transition-colors ${
                         les.completed ? 'bg-slate-50/80' : 'bg-white'
                       }`}
                     >
@@ -753,7 +803,7 @@ export default function CourseManagementView({
                       </button>
 
                       <span
-                        className={`w-12 text-xs font-mono font-bold shrink-0 ${
+                        className={`w-9 sm:w-11 text-xs font-mono font-bold shrink-0 ${
                           les.completed ? 'line-through text-black/45' : 'text-black'
                         }`}
                       >
@@ -761,39 +811,50 @@ export default function CourseManagementView({
                         {unitLabel}
                       </span>
 
-                      {/* 강의명 (선택) — 기존 본교재 범위 칸보다 살짝 짧은 정도로 넓게 확장 */}
+                      {/* 강의명 (선택) — 시간 칸 왼쪽까지만 차지하며 한 줄 유지 */}
                       <input
                         type="text"
                         placeholder="강의명 (선택)"
                         value={les.title || ''}
                         onChange={(e) => handleLessonTitleChange(les.id, e.target.value)}
-                        className="flex-1 min-w-[160px] sm:max-w-[460px] h-8 px-2.5 rounded-lg border border-slate-300 bg-white text-xs text-black placeholder:text-black/35"
+                        className={`flex-1 min-w-0 h-8 px-2 rounded-lg border text-xs text-black placeholder:text-black/35 transition-colors focus:outline-none ${
+                          (les.title || '').trim()
+                            ? 'border-transparent bg-transparent focus:border-slate-300 focus:bg-white'
+                            : 'border-slate-300 bg-white'
+                        }`}
                       />
 
-                      {/* 우측 정렬 영역: 본교재 범위 (컴팩트 폭) + 복습 뱃지 + 삭제 */}
-                      <div className="ml-auto flex items-center gap-2 shrink-0 w-full sm:w-auto justify-end">
+                      {/* 우측 밀착 영역: (인강 시간 선택) + 교재 범위 + 삭제 */}
+                      <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                        {selectedCourse.deliveryType === 'online' && (
+                          <select
+                            value={lessonDurMin}
+                            onChange={(e) =>
+                              handleLessonDurationChange(les.id, Number(e.target.value))
+                            }
+                            title="강의 시간 선택"
+                            className={`h-8 px-1.5 sm:px-2 rounded-lg border font-mono text-xs transition-colors focus:outline-none cursor-pointer shrink-0 ${
+                              lessonDurMin > 0
+                                ? 'border-transparent bg-transparent appearance-none text-black font-semibold text-right focus:border-slate-300 focus:bg-white focus:text-left'
+                                : 'border-slate-300 bg-white text-black/45'
+                            }`}
+                          >
+                            <option value={0}>강의 시간</option>
+                            {ONLINE_DURATION_OPTIONS.map((m) => (
+                              <option key={m} value={m} className="text-black">
+                                {formatMinShort(m)}
+                              </option>
+                            ))}
+                          </select>
+                        )}
+
                         <input
                           type="text"
-                          placeholder="본교재 범위"
+                          placeholder="교재 범위"
                           value={rangeValue}
                           onChange={(e) => handleLessonRangeChange(les.id, e.target.value)}
-                          className="w-32 sm:w-36 h-8 px-2.5 rounded-lg border border-slate-300 bg-white font-mono text-xs text-black placeholder:text-black/35"
+                          className="w-16 sm:w-20 h-8 px-1.5 sm:px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs text-black placeholder:text-black/35 focus:border-black focus:outline-none shrink-0"
                         />
-
-                        {activeMainTextbook && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenTextbook(activeMainTextbook.id)}
-                            className={`h-7 px-2 rounded-lg border text-[11px] font-mono font-bold shrink-0 transition-colors ${
-                              reviewDone >= reviewArr.length && reviewArr.length > 0
-                                ? 'bg-slate-900 border-black text-white'
-                                : 'bg-slate-100 border-slate-300 text-black hover:bg-slate-200'
-                            }`}
-                            title="본교재 복습표 열기"
-                          >
-                            복습 {reviewDone}/{reviewArr.length}
-                          </button>
-                        )}
 
                         <button
                           type="button"

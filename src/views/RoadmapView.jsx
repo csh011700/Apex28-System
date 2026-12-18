@@ -25,6 +25,12 @@ const EVENT_TYPE_OPTIONS = [
   { key: 'milestone', label: '주요 일정' },
 ];
 
+const COURSE_BLOCK_HEIGHT = 58;
+const COURSE_LANE_GAP = 4;
+const COURSE_LANE_STEP = COURSE_BLOCK_HEIGHT + COURSE_LANE_GAP;
+const COURSE_MIN_WIDTH_PX = 22;
+const EXAM_STRIP_LANE_HEIGHT = 42;
+
 function parseYmdUtcMs(ymd) {
   if (!ymd || typeof ymd !== 'string') return NaN;
   const parts = ymd.split('-').map(Number);
@@ -105,25 +111,34 @@ function getEventTypeBadge(type) {
   return '주요 일정';
 }
 
-// 강좌 블록 가로 레인 배정 (겹침 방지)
+// 강좌 블록 가로 레인 배정 (날짜 + 최소 폭 기준 시각적 겹침 방지)
 function assignHorizontalLanes(items) {
   const sorted = [...items].sort(
     (a, b) => a.startMs - b.startMs || a.endMs - b.endMs
   );
-  const laneEnds = [];
+  const laneTrack = [];
   const placed = sorted.map((item) => {
-    let laneIdx = laneEnds.findIndex((endMs) => endMs < item.startMs);
+    let laneIdx = laneTrack.findIndex(
+      (lane) =>
+        lane.endMs < item.startMs && lane.visualEndPct <= item.leftPct + 0.05
+    );
     if (laneIdx === -1) {
-      laneIdx = laneEnds.length;
-      laneEnds.push(item.endMs);
+      laneIdx = laneTrack.length;
+      laneTrack.push({
+        endMs: item.endMs,
+        visualEndPct: item.visualEndPct,
+      });
     } else {
-      laneEnds[laneIdx] = item.endMs;
+      laneTrack[laneIdx] = {
+        endMs: item.endMs,
+        visualEndPct: item.visualEndPct,
+      };
     }
     return { ...item, laneIdx };
   });
   return {
     items: placed,
-    laneCount: Math.max(1, laneEnds.length),
+    laneCount: Math.max(1, laneTrack.length),
   };
 }
 
@@ -133,7 +148,7 @@ function assignExamChipLanes(items) {
   const laneRightEdges = [];
   const placed = sorted.map((item) => {
     let laneIdx = laneRightEdges.findIndex(
-      (rightPct) => rightPct + 1.0 <= item.spanStartPct
+      (rightPct) => rightPct + 1.6 <= item.spanStartPct
     );
     if (laneIdx === -1) {
       laneIdx = laneRightEdges.length;
@@ -275,24 +290,6 @@ export default function RoadmapView({
     };
   }, [confirmedCourses, sortedRoadmapEvents]);
 
-  const getPositionStyle = (startYmd, endYmd) => {
-    const s = parseYmdUtcMs(startYmd);
-    const e = parseYmdUtcMs(endYmd || startYmd);
-    const clampedStart = Math.max(timelineBounds.startMs, s);
-    const clampedEnd = Math.min(timelineBounds.endMs, Math.max(s, e));
-
-    const leftPct =
-      ((clampedStart - timelineBounds.startMs) / timelineBounds.totalMs) * 100;
-    const rawWidthPct =
-      ((clampedEnd - clampedStart + 86400000) / timelineBounds.totalMs) * 100;
-
-    return {
-      left: `${Math.max(0, Math.min(98.5, leftPct))}%`,
-      width: `${Math.max(0.4, Math.min(100 - leftPct, rawWidthPct))}%`,
-      minWidth: '22px',
-    };
-  };
-
   // 오늘 기준 세로선 위치
   const todayLineLeftPct = useMemo(() => {
     const nowMs = parseYmdUtcMs(today);
@@ -327,13 +324,13 @@ export default function RoadmapView({
         const centerPct = Math.max(0.5, Math.min(99.5, rawCenterPct));
 
         const shortDateText = formatShortRange(sStr, eStr);
-        // 글자 길이에 비례한 예상 가로 점유율(%) 계산 (표 트랙 기준 약 710px 환산)
+        // iPad Safari 폰트 메트릭까지 여유 있게 반영한 가로 점유율(%) 계산
         const titleChars = [...String(ev.title || '')].reduce(
-          (acc, ch) => acc + (ch.charCodeAt(0) > 127 ? 10.5 : 6.2),
+          (acc, ch) => acc + (ch.charCodeAt(0) > 127 ? 11.5 : 6.6),
           0
         );
-        const dateChars = shortDateText.length * 5.6;
-        const estPx = Math.max(64, Math.max(titleChars, dateChars) + 20);
+        const dateChars = shortDateText.length * 6.0;
+        const estPx = Math.max(68, Math.max(titleChars, dateChars) + 24);
         const estPct = Math.min(45, (estPx / 710) * 100);
 
         let alignMode = 'center';
@@ -372,6 +369,7 @@ export default function RoadmapView({
     const instMap = new Map(
       (state.instructors || []).map((i) => [i.id, i.name])
     );
+    const minVisualWidthPct = ((COURSE_MIN_WIDTH_PX + 2) / 710) * 100;
 
     return (state.subjects || [])
       .map((sub) => {
@@ -382,14 +380,43 @@ export default function RoadmapView({
             const label = instName
               ? `${instName} · ${getCourseDisplayLabel(c)}`
               : getCourseDisplayLabel(c);
+            const startMs = parseYmdUtcMs(c.startDate);
+            const endMs = parseYmdUtcMs(c.endDate);
+            const clampedStart = Math.max(timelineBounds.startMs, startMs);
+            const clampedEnd = Math.min(
+              timelineBounds.endMs,
+              Math.max(startMs, endMs)
+            );
+            const leftPct = Math.max(
+              0,
+              Math.min(
+                98.5,
+                ((clampedStart - timelineBounds.startMs) /
+                  timelineBounds.totalMs) *
+                  100
+              )
+            );
+            const rawWidthPct =
+              ((clampedEnd - clampedStart + 86400000) /
+                timelineBounds.totalMs) *
+              100;
+            const widthPct = Math.max(0.4, Math.min(100 - leftPct, rawWidthPct));
+            const visualEndPct = Math.min(
+              100,
+              leftPct + Math.max(widthPct, minVisualWidthPct)
+            );
+
             return {
               id: c.id,
               title: label,
               subjectName: sub.name,
               startStr: c.startDate,
               endStr: c.endDate,
-              startMs: parseYmdUtcMs(c.startDate),
-              endMs: parseYmdUtcMs(c.endDate),
+              startMs,
+              endMs,
+              leftPct,
+              widthPct,
+              visualEndPct,
               durationDays: diffDaysInclusive(c.startDate, c.endDate),
               color: sub.color || '#2563eb',
             };
@@ -402,7 +429,7 @@ export default function RoadmapView({
         };
       })
       .filter((row) => row.items.length > 0);
-  }, [state.subjects, state.instructors, confirmedCourses]);
+  }, [state.subjects, state.instructors, confirmedCourses, timelineBounds]);
 
   const openAddEventModal = () => {
     setEvType('exam');
@@ -431,66 +458,69 @@ export default function RoadmapView({
     setShowAddEventModal(false);
   };
 
-  // 세련된 파스텔 강좌 블록 렌더러
-  const renderCourseBlock = ({
-    key,
-    title,
-    startStr,
-    endStr,
-    durationDays,
-    colorHex,
-    onClick,
-  }) => {
-    const posStyle = getPositionStyle(startStr, endStr);
-    const pastelStyle = hexToPastelStyle(colorHex);
-    const shortDateText = formatShortRange(startStr, endStr);
-    const isNarrowVertical = durationDays < 14;
+  // 세련된 파스텔 강좌 블록 렌더러 (iPad Safari 호환 + 위쪽 선 밀착)
+  const renderCourseBlock = (crs) => {
+    const pastelStyle = hexToPastelStyle(crs.color);
+    const shortDateText = formatShortRange(crs.startStr, crs.endStr);
+    const isNarrowVertical = crs.durationDays < 14;
+    const topPx = crs.laneIdx * COURSE_LANE_STEP;
 
     return (
       <button
-        key={key}
+        key={crs.id}
         type="button"
-        onClick={onClick}
+        onClick={() =>
+          setInspectItem({
+            kind: 'course',
+            id: crs.id,
+            badge: crs.subjectName,
+            title: crs.title,
+            startStr: crs.startStr,
+            endStr: crs.endStr,
+            durationDays: crs.durationDays,
+            canDelete: false,
+          })
+        }
         style={{
-          ...posStyle,
+          left: `min(${crs.leftPct}%, calc(100% - ${COURSE_MIN_WIDTH_PX}px))`,
+          width: `${crs.widthPct}%`,
+          minWidth: `${COURSE_MIN_WIDTH_PX}px`,
+          top: `${topPx}px`,
+          height: `${COURSE_BLOCK_HEIGHT}px`,
           ...pastelStyle,
         }}
-        title={`${title} (${formatFullRange(startStr, endStr)})`}
-        className={`absolute top-1.5 h-[62px] rounded-[4px] border text-black overflow-hidden transition-all hover:brightness-95 shadow-2xs ${
-          isNarrowVertical
-            ? 'px-0.5 py-1 flex items-center justify-center'
-            : 'px-2 py-1.5 flex flex-col justify-center items-start text-left'
-        }`}
+        title={`${crs.title} (${formatFullRange(crs.startStr, crs.endStr)})`}
+        className="absolute block appearance-none m-0 p-0 box-border rounded-[4px] border text-black overflow-hidden transition-all hover:brightness-95 shadow-2xs"
       >
         {isNarrowVertical ? (
-          <span
-            style={{
-              writingMode: 'vertical-rl',
-              textOrientation: 'upright',
-            }}
-            className="text-[9.5px] font-bold text-black leading-none tracking-tighter max-h-full overflow-hidden whitespace-nowrap"
-          >
-            {title}
+          <span className="w-full h-full px-0.5 py-1 flex items-center justify-center overflow-hidden">
+            <span
+              style={{
+                writingMode: 'vertical-rl',
+                textOrientation: 'upright',
+              }}
+              className="inline-block text-[9.5px] font-bold text-black leading-none tracking-tighter max-h-full overflow-hidden whitespace-nowrap"
+            >
+              {crs.title}
+            </span>
           </span>
         ) : (
-          <>
-            <span className="w-full text-[10px] font-bold text-black leading-snug truncate">
-              {title}
+          <span className="w-full h-full px-2 py-1.5 flex flex-col justify-center items-start text-left overflow-hidden">
+            <span className="block w-full text-[10px] font-bold text-black leading-snug truncate">
+              {crs.title}
             </span>
-            <span className="w-full text-[8.5px] font-mono font-medium text-black/75 leading-tight truncate mt-0.5">
+            <span className="block w-full text-[8.5px] font-mono font-medium text-black/75 leading-tight truncate mt-0.5">
               {shortDateText}
             </span>
-          </>
+          </span>
         )}
       </button>
     );
   };
 
-  const LANE_HEIGHT = 74;
-  const EXAM_STRIP_LANE_HEIGHT = 46;
   const examStripHeight =
     examMarkerLayout.items.length > 0
-      ? examMarkerLayout.laneCount * EXAM_STRIP_LANE_HEIGHT + 8
+      ? examMarkerLayout.laneCount * EXAM_STRIP_LANE_HEIGHT + 4
       : 0;
 
   return (
@@ -526,8 +556,11 @@ export default function RoadmapView({
 
       {/* 1년 타임라인 차트 + 표 바로 아래 바싹 붙은 가로 시험 표시 블록 */}
       <div className="overflow-x-auto pb-1">
-        <div className="min-w-[820px]">
-          {/* 메인 시간표 테이블 (시험일정 칸 제거, 위에는 '7월' 같이 월만 표기) */}
+        <div
+          className="min-w-[820px]"
+          style={{ WebkitTextSizeAdjust: '100%' }}
+        >
+          {/* 메인 시간표 테이블 */}
           <div className="rounded-2xl border border-slate-300 bg-white overflow-hidden">
             {/* 월 헤더 */}
             <div className="grid grid-cols-[110px_minmax(0,1fr)] border-b border-slate-300 bg-slate-50">
@@ -575,89 +608,67 @@ export default function RoadmapView({
                   강좌 관리에서 수강 시작일과 종료일을 입력한 강좌가 여기에 자동으로 표시됩니다.
                 </div>
               ) : (
-                subjectRows.map(({ subject, items, laneCount }) => (
-                  <div
-                    key={subject.id}
-                    className="grid grid-cols-[110px_minmax(0,1fr)] border-b last:border-b-0 border-slate-200"
-                  >
-                    <div className="px-3 py-2.5 border-r border-slate-200 bg-slate-50/30 flex items-center gap-1.5">
-                      <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{ backgroundColor: subject.color }}
-                      />
-                      <span className="text-xs font-black text-black truncate">
-                        {subject.name}
-                      </span>
-                    </div>
+                subjectRows.map(({ subject, items, laneCount }) => {
+                  const rowHeightPx =
+                    laneCount * COURSE_BLOCK_HEIGHT +
+                    Math.max(0, laneCount - 1) * COURSE_LANE_GAP +
+                    4;
 
+                  return (
                     <div
-                      className="relative"
-                      style={{ height: `${laneCount * LANE_HEIGHT}px` }}
+                      key={subject.id}
+                      className="grid grid-cols-[110px_minmax(0,1fr)] border-b last:border-b-0 border-slate-200"
                     >
-                      {/* 월 세로 눈금 */}
-                      <div
-                        className="absolute inset-0 grid pointer-events-none"
-                        style={{
-                          gridTemplateColumns: `repeat(${timelineBounds.months.length}, minmax(0, 1fr))`,
-                        }}
-                      >
-                        {timelineBounds.months.map((m) => (
-                          <div
-                            key={m.key}
-                            className="border-r last:border-r-0 border-slate-100 h-full"
-                          />
-                        ))}
+                      <div className="px-3 py-2.5 border-r border-slate-200 bg-slate-50/30 flex items-center gap-1.5">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: subject.color }}
+                        />
+                        <span className="text-xs font-black text-black truncate">
+                          {subject.name}
+                        </span>
                       </div>
 
-                      {/* 오늘 표시선 */}
-                      {todayLineLeftPct !== null && (
+                      <div
+                        className="relative overflow-hidden"
+                        style={{ height: `${rowHeightPx}px` }}
+                      >
+                        {/* 월 세로 눈금 */}
                         <div
-                          className="absolute top-0 bottom-0 w-px bg-rose-500/70 z-10 pointer-events-none"
-                          style={{ left: `${todayLineLeftPct}%` }}
-                        />
-                      )}
-
-                      {/* 강좌 블록들 */}
-                      {items.map((crs) => (
-                        <div
-                          key={crs.id}
-                          className="absolute inset-x-0"
+                          className="absolute inset-0 grid pointer-events-none"
                           style={{
-                            top: `${crs.laneIdx * LANE_HEIGHT}px`,
-                            height: `${LANE_HEIGHT}px`,
+                            gridTemplateColumns: `repeat(${timelineBounds.months.length}, minmax(0, 1fr))`,
                           }}
                         >
-                          {renderCourseBlock({
-                            key: crs.id,
-                            title: crs.title,
-                            startStr: crs.startStr,
-                            endStr: crs.endStr,
-                            durationDays: crs.durationDays,
-                            colorHex: crs.color,
-                            onClick: () =>
-                              setInspectItem({
-                                kind: 'course',
-                                id: crs.id,
-                                badge: crs.subjectName,
-                                title: crs.title,
-                                startStr: crs.startStr,
-                                endStr: crs.endStr,
-                                durationDays: crs.durationDays,
-                                canDelete: false,
-                              }),
-                          })}
+                          {timelineBounds.months.map((m) => (
+                            <div
+                              key={m.key}
+                              className="border-r last:border-r-0 border-slate-100 h-full"
+                            />
+                          ))}
                         </div>
-                      ))}
+
+                        {/* 오늘 표시선 */}
+                        {todayLineLeftPct !== null && (
+                          <div
+                            className="absolute top-0 bottom-0 w-px bg-rose-500/70 z-10 pointer-events-none"
+                            style={{ left: `${todayLineLeftPct}%` }}
+                          />
+                        )}
+
+                        {/* 강좌 블록들 (위쪽 선에 완전히 밀착) */}
+                        {items.map((crs) => renderCourseBlock(crs))}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
 
-          {/* 표 바로 아래에 바싹 붙은 가로 시험 표시 블록 + 블록 가운데 위로 이어지는 얇은 점선 */}
+          {/* 표 바로 아래 선에 완전히 바짝 붙은 가로 시험 표시 블록 */}
           {examMarkerLayout.items.length > 0 && (
-            <div className="grid grid-cols-[110px_minmax(0,1fr)]">
+            <div className="grid grid-cols-[110px_minmax(0,1fr)] px-px">
               <div />
               <div
                 className="relative"
@@ -665,61 +676,70 @@ export default function RoadmapView({
               >
                 {examMarkerLayout.items.map((ev) => {
                   const pastel = hexToPastelStyle(ev.color || '#e11d48');
-                  const blockTopPx = ev.laneIdx * EXAM_STRIP_LANE_HEIGHT + 7;
+                  const blockTopPx = ev.laneIdx * EXAM_STRIP_LANE_HEIGHT;
 
-                  const horizontalPosStyle =
+                  const anchorStyle =
                     ev.alignMode === 'left'
-                      ? { left: '2px' }
+                      ? { left: '0px', top: `${blockTopPx}px` }
                       : ev.alignMode === 'right'
-                      ? { right: '2px' }
-                      : {
-                          left: `${ev.centerPct}%`,
-                          transform: 'translateX(-50%)',
-                        };
+                      ? { right: '0px', top: `${blockTopPx}px` }
+                      : { left: `${ev.centerPct}%`, top: `${blockTopPx}px` };
+
+                  const anchorFlexAlign =
+                    ev.alignMode === 'left'
+                      ? 'justify-start'
+                      : ev.alignMode === 'right'
+                      ? 'justify-end'
+                      : 'justify-center';
 
                   return (
                     <React.Fragment key={`exam_marker_${ev.id}`}>
-                      {/* 표 하단에서 시험 블록 가운데 상단까지 연결되는 얇은 점선 */}
-                      <div
-                        style={{
-                          left: `${ev.centerPct}%`,
-                          top: '0px',
-                          height: `${blockTopPx}px`,
-                          borderColor: ev.color || '#64748b',
-                        }}
-                        className="absolute w-0 border-l border-dotted opacity-75 pointer-events-none"
-                      />
+                      {/* 2번째 줄 이하 시험 블록 상단까지 이어지는 얇은 점선 */}
+                      {blockTopPx > 0 && (
+                        <div
+                          style={{
+                            left: `${ev.centerPct}%`,
+                            top: '0px',
+                            height: `${blockTopPx}px`,
+                            borderColor: ev.color || '#64748b',
+                          }}
+                          className="absolute w-0 border-l border-dotted opacity-75 pointer-events-none"
+                        />
+                      )}
 
-                      {/* 가로 시험 블록 (글자 잘리지 않도록 내용 폭에 맞춰 자동 확장) */}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setInspectItem({
-                            kind: 'event',
-                            id: ev.id,
-                            badge: getEventTypeBadge(ev.type),
-                            title: ev.title,
-                            startStr: ev.startStr,
-                            endStr: ev.endStr,
-                            durationDays: ev.durationDays,
-                            canDelete: ev.type !== 'csat',
-                          })
-                        }
-                        style={{
-                          top: `${blockTopPx}px`,
-                          ...horizontalPosStyle,
-                          ...pastel,
-                        }}
-                        title={`${ev.title} (${formatFullRange(ev.startStr, ev.endStr)})`}
-                        className="absolute z-10 w-max rounded-[4px] border px-2 py-1 flex flex-col items-center justify-center text-center text-black whitespace-nowrap hover:brightness-95 transition shadow-2xs"
+                      {/* Safari 폭 찌그러짐 방지 앵커 컨테이너 + 가로 시험 블록 */}
+                      <div
+                        style={anchorStyle}
+                        className={`absolute z-10 w-0 overflow-visible flex ${anchorFlexAlign} pointer-events-none`}
                       >
-                        <span className="text-[10px] font-bold text-black leading-tight">
-                          {ev.title}
-                        </span>
-                        <span className="text-[8.5px] font-mono text-black/75 leading-tight mt-0.5">
-                          {ev.shortDateText}
-                        </span>
-                      </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setInspectItem({
+                              kind: 'event',
+                              id: ev.id,
+                              badge: getEventTypeBadge(ev.type),
+                              title: ev.title,
+                              startStr: ev.startStr,
+                              endStr: ev.endStr,
+                              durationDays: ev.durationDays,
+                              canDelete: ev.type !== 'csat',
+                            })
+                          }
+                          style={pastel}
+                          title={`${ev.title} (${formatFullRange(ev.startStr, ev.endStr)})`}
+                          className="pointer-events-auto shrink-0 appearance-none m-0 rounded-[4px] border px-2 py-1 text-center text-black whitespace-nowrap hover:brightness-95 transition shadow-2xs"
+                        >
+                          <span className="flex flex-col items-center justify-center">
+                            <span className="text-[10px] font-bold text-black leading-tight">
+                              {ev.title}
+                            </span>
+                            <span className="text-[8.5px] font-mono text-black/75 leading-tight mt-0.5">
+                              {ev.shortDateText}
+                            </span>
+                          </span>
+                        </button>
+                      </div>
                     </React.Fragment>
                   );
                 })}

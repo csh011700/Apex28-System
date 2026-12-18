@@ -1,6 +1,7 @@
 import {
   FIXED_EVENT_COLORS,
   getDefaultReviewRounds,
+  getDefaultPrepRounds,
   safePct,
   addDaysKst,
   getDayOfWeekMon0,
@@ -26,11 +27,37 @@ export function buildCourseLessons(count, idPrefix = 'les') {
     completedAt: '',
     textbookRange: '',
     rangesByTextbook: {},
+    durationMin: 0,
   }));
 }
 
 export function isProbTrackTextbook(tb) {
   return Boolean(tb && tb.subjectId === 'sub_math' && tb.mathSubSubject === '확통');
+}
+
+export function isKoreanMainTextbook(tb) {
+  return Boolean(tb && tb.subjectId === 'sub_kor' && tb.role !== 'sub');
+}
+
+export function getPrepRoundsForTextbook(tb) {
+  if (!isKoreanMainTextbook(tb)) return 0;
+  if (tb.prepRounds !== undefined && tb.prepRounds !== null && tb.prepRounds !== '') {
+    const n = Math.floor(Number(tb.prepRounds));
+    return Number.isFinite(n)
+      ? Math.max(0, Math.min(10, n))
+      : getDefaultPrepRounds(tb.subjectId);
+  }
+  return getDefaultPrepRounds(tb.subjectId);
+}
+
+export function getLessonDurationMin(course, lesson = null) {
+  if (!course) return 0;
+  if (course.deliveryType === 'online') {
+    const m = Number(lesson?.durationMin);
+    return Number.isFinite(m) && m > 0 ? Math.round(m) : 0;
+  }
+  const cMin = Number(course.lessonDurationMin);
+  return Number.isFinite(cMin) && cMin > 0 ? Math.round(cMin) : 0;
 }
 
 export function getCourseLessonsForTrack(course, track = 'shared') {
@@ -71,6 +98,45 @@ export function getLessonRangeForTextbook(lesson, textbook) {
     return '';
   }
   return lesson.textbookRange || '';
+}
+
+export function getNormalizedLessonPreps(textbook, lessonId) {
+  const rounds = getPrepRoundsForTextbook(textbook);
+  if (rounds <= 0) return [];
+  const raw = textbook?.lessonPreps?.[lessonId];
+  return Array.from({ length: rounds }, (_, idx) => {
+    const item = Array.isArray(raw) ? raw[idx] : null;
+    if (item && typeof item === 'object') {
+      return { completed: Boolean(item.completed), completedAt: item.completedAt || '' };
+    }
+    if (typeof item === 'boolean') {
+      return { completed: item, completedAt: '' };
+    }
+    return { completed: false, completedAt: '' };
+  });
+}
+
+export function normalizeLessonPrepsMap(rawMap = {}, prepRounds = 0, lessons = []) {
+  const rounds = Math.max(0, Math.floor(Number(prepRounds) || 0));
+  const next = {};
+  const keys = new Set(Object.keys(rawMap || {}));
+  for (const les of lessons || []) {
+    if (les?.id) keys.add(les.id);
+  }
+  for (const key of keys) {
+    const arr = Array.isArray(rawMap?.[key]) ? rawMap[key] : [];
+    next[key] = Array.from({ length: rounds }, (_, idx) => {
+      const item = arr[idx];
+      if (item && typeof item === 'object') {
+        return { completed: Boolean(item.completed), completedAt: item.completedAt || '' };
+      }
+      if (typeof item === 'boolean') {
+        return { completed: item, completedAt: '' };
+      }
+      return { completed: false, completedAt: '' };
+    });
+  }
+  return next;
 }
 
 export function getNormalizedLessonReviews(textbook, lessonId) {
@@ -115,24 +181,41 @@ export function normalizeLessonReviewsMap(rawMap = {}, reviewRounds = 3, lessons
 }
 
 export function evaluateMainTextbookReview(textbook) {
-  const rounds = Math.max(
+  const reviewRounds = Math.max(
     1,
     Math.floor(Number(textbook?.reviewRounds) || getDefaultReviewRounds(textbook?.subjectId))
   );
-  const map = textbook?.lessonReviews || {};
-  const lessonIds = Object.keys(map);
-  const totalSlots = lessonIds.length * rounds;
-  let completedSlots = 0;
+  const prepRounds = getPrepRoundsForTextbook(textbook);
+  const reviewMap = textbook?.lessonReviews || {};
+  const prepMap = textbook?.lessonPreps || {};
+  const lessonIds = Array.from(new Set([...Object.keys(reviewMap), ...Object.keys(prepMap)]));
+
+  const prepTotal = lessonIds.length * prepRounds;
+  const reviewTotal = lessonIds.length * reviewRounds;
+  const totalSlots = prepTotal + reviewTotal;
+
+  let prepCompleted = 0;
+  let reviewCompleted = 0;
 
   for (const id of lessonIds) {
-    const arr = getNormalizedLessonReviews(textbook, id);
-    completedSlots += arr.filter((r) => r.completed).length;
+    if (prepRounds > 0) {
+      const pArr = getNormalizedLessonPreps(textbook, id);
+      prepCompleted += pArr.filter((r) => r.completed).length;
+    }
+    const rArr = getNormalizedLessonReviews(textbook, id);
+    reviewCompleted += rArr.filter((r) => r.completed).length;
   }
+
+  const completedSlots = prepCompleted + reviewCompleted;
 
   return {
     mode: 'main_review',
     completedAmount: completedSlots,
     totalAmount: totalSlots,
+    prepCompleted,
+    prepTotal,
+    reviewCompleted,
+    reviewTotal,
     pct: safePct(completedSlots, totalSlots),
     reviewCount: completedSlots,
   };
@@ -210,16 +293,29 @@ export function evaluateTextbookProgress(tb) {
 }
 
 export function getNextRoundForLesson(textbook, lessonId) {
+  const prepArr = getNormalizedLessonPreps(textbook, lessonId);
+  const nextPrepIdx = prepArr.findIndex((r) => !r.completed);
+  if (nextPrepIdx !== -1) {
+    return {
+      kind: 'prep',
+      roundIndex: nextPrepIdx,
+      roundNumber: nextPrepIdx + 1,
+      allDone: false,
+    };
+  }
+
   const arr = getNormalizedLessonReviews(textbook, lessonId);
   const nextIdx = arr.findIndex((r) => !r.completed);
   if (nextIdx === -1) {
     return {
+      kind: 'review',
       roundIndex: arr.length - 1,
       roundNumber: arr.length,
       allDone: true,
     };
   }
   return {
+    kind: 'review',
     roundIndex: nextIdx,
     roundNumber: nextIdx + 1,
     allDone: false,

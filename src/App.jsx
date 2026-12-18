@@ -19,11 +19,17 @@ import {
   getKstTimeNow,
   addDaysKst,
   getDefaultReviewRounds,
+  getDefaultPrepRounds,
   uid,
 } from './utils/constants';
 import {
   createEmptyStages,
   buildCourseLessons,
+  getCourseLessonsForTrack,
+  getLessonDurationMin,
+  getPrepRoundsForTextbook,
+  getNormalizedLessonPreps,
+  normalizeLessonPrepsMap,
   getNormalizedLessonReviews,
   normalizeLessonReviewsMap,
   isProbTrackTextbook,
@@ -80,7 +86,21 @@ export default function App() {
   const [elapsedSec, setElapsedSec] = useState(() =>
     computeTimerElapsed(loadSavedTimer())
   );
-  const [pendingTimerPayload, setPendingTimerPayload] = useState(null);
+  // 다른 할 일을 중도에 시작해 '재개' 대기 상태가 된 할 일 ID 목록 (1초 미만 전환도 보장)
+  const [pausedTaskIds, setPausedTaskIds] = useState([]);
+
+  // 현재 활성 할 일의 이전 저장 누적 시간 (재개 시 상단 타임박스 이어서 표시용)
+  const activeTaskSavedSec = useMemo(() => {
+    if (!activeTimer?.taskId) return 0;
+    return (state.studySessions || []).reduce((acc, s) => {
+      if (s.taskId === activeTimer.taskId) {
+        return acc + (Number(s.durationSec) || 0);
+      }
+      return acc;
+    }, 0);
+  }, [activeTimer?.taskId, state.studySessions]);
+
+  const displayElapsedSec = activeTaskSavedSec + elapsedSec;
 
   // 1) 학습 상태 자동 저장
   useEffect(() => {
@@ -122,6 +142,7 @@ export default function App() {
   const handleRestoreState = (restoredData) => {
     setState(restoredData);
     setActiveTextbookId('');
+    setPausedTaskIds([]);
     const firstSub = restoredData.subjects[0]?.id || 'sub_math';
     const firstInst =
       restoredData.instructors.find((i) => i.subjectId === firstSub)?.id ||
@@ -329,12 +350,15 @@ export default function App() {
       textbookId: payload.textbookId || '',
       lessonId: payload.lessonId || '',
       mathTrack: payload.mathTrack || '',
+      prepRoundIndex:
+        typeof payload.prepRoundIndex === 'number' ? payload.prepRoundIndex : -1,
       reviewRoundIndex:
         typeof payload.reviewRoundIndex === 'number' ? payload.reviewRoundIndex : -1,
       checklistItemId: payload.checklistItemId || '',
       rangeStart: Number(payload.rangeStart) || 0,
       rangeEnd: Number(payload.rangeEnd) || 0,
       createdRangeLogId: '',
+      createdStudySessionId: '',
     };
 
     setState((prev) => ({
@@ -346,6 +370,38 @@ export default function App() {
   const handleToggleTask = (taskId) => {
     const today = getKstToday();
 
+    // 현재 상단 타임박스에 잡혀 있는 할 일을 바로 완료 체크하면 그때까지의 시간을 합산 저장하고 타이머 종료
+    const currentTask = state.studyTasks.find((t) => t.id === taskId);
+    let completedSessionToAppend = null;
+    if (
+      currentTask &&
+      !currentTask.completed &&
+      activeTimer &&
+      activeTimer.taskId === taskId
+    ) {
+      const finalSec = computeTimerElapsed(activeTimer);
+      if (finalSec > 0) {
+        completedSessionToAppend = {
+          id: uid('sess'),
+          date: today,
+          subjectId: activeTimer.subjectId,
+          taskId: activeTimer.taskId || '',
+          title: activeTimer.title,
+          studyType: activeTimer.studyType || '',
+          durationSec: finalSec,
+          source: 'timer',
+          startedAt: activeTimer.startedAt || '',
+          endedAt: getKstTimeNow(),
+          memo: '',
+        };
+      }
+      setActiveTimer(null);
+    }
+
+    if (currentTask && !currentTask.completed) {
+      setPausedTaskIds((prev) => prev.filter((id) => id !== taskId));
+    }
+
     setState((prev) => {
       const target = prev.studyTasks.find((t) => t.id === taskId);
       if (!target) return prev;
@@ -353,10 +409,16 @@ export default function App() {
       const nextCompleted = !target.completed;
       let nextCourses = prev.courses;
       let nextTextbooks = prev.textbooks;
+      let nextStudySessions = prev.studySessions;
       let nextCreatedRangeLogId = target.createdRangeLogId || '';
+      let nextCreatedStudySessionId = target.createdStudySessionId || '';
 
-      // 1) [수업] 할 일 -> 강좌 차시 완료 상태 동기화 (대수·미적1 / 확통 트랙 구분 지원)
-      if (target.studyType === '수업' && target.courseId && target.lessonId) {
+      // 1) [수업/인강] 할 일 -> 강좌 차시 완료 동기화 + 수업 러닝타임 자동 합산/차감
+      if (
+        (target.studyType === '수업' || target.studyType === '인강') &&
+        target.courseId &&
+        target.lessonId
+      ) {
         nextCourses = prev.courses.map((crs) => {
           if (crs.id !== target.courseId) return crs;
           if (crs.hasSeparateProbTrack && target.mathTrack === 'prob') {
@@ -386,11 +448,73 @@ export default function App() {
             ),
           };
         });
+
+        if (nextCompleted) {
+          const linkedCourse = prev.courses.find((c) => c.id === target.courseId);
+          const trackLessons = linkedCourse
+            ? getCourseLessonsForTrack(
+                linkedCourse,
+                target.mathTrack === 'prob' ? 'prob' : 'shared'
+              )
+            : [];
+          const linkedLesson =
+            trackLessons.find((l) => l.id === target.lessonId) || null;
+          const autoDurationMin = getLessonDurationMin(linkedCourse, linkedLesson);
+
+          if (autoDurationMin > 0) {
+            const newSessId = uid('sess');
+            nextCreatedStudySessionId = newSessId;
+            const autoSession = {
+              id: newSessId,
+              date: target.date || today,
+              subjectId: target.subjectId,
+              taskId: target.id,
+              title: target.title,
+              studyType: target.studyType || '수업',
+              durationSec: autoDurationMin * 60,
+              source: 'auto_class',
+              startedAt: '',
+              endedAt: getKstTimeNow(),
+              memo: '수업 완료 자동 반영',
+            };
+            nextStudySessions = [autoSession, ...nextStudySessions];
+          }
+        } else if (target.createdStudySessionId) {
+          const removeSessId = target.createdStudySessionId;
+          nextCreatedStudySessionId = '';
+          nextStudySessions = nextStudySessions.filter(
+            (s) => s.id !== removeSessId
+          );
+        }
       }
 
-      // 2) [본교재 복습] 할 일 -> 본교재 해당 차시 회독 체크박스 동기화
+      // 2-a) [국어 본교재 예습] 할 일 -> 본교재 해당 차시 예습 체크박스 동기화
+      if (target.textbookId && target.lessonId && target.prepRoundIndex >= 0) {
+        nextTextbooks = nextTextbooks.map((tb) => {
+          if (tb.id !== target.textbookId) return tb;
+          const arr = getNormalizedLessonPreps(tb, target.lessonId);
+          if (arr.length === 0) return tb;
+          const updatedArr = arr.map((item, idx) =>
+            idx === target.prepRoundIndex
+              ? {
+                  completed: nextCompleted,
+                  completedAt: nextCompleted ? today : '',
+                }
+              : item
+          );
+          return {
+            ...tb,
+            lessonPreps: {
+              ...(tb.lessonPreps || {}),
+              [target.lessonId]: updatedArr,
+            },
+          };
+        });
+      }
+
+      // 2-b) [본교재 복습] 할 일 -> 본교재 해당 차시 회독 체크박스 동기화
       if (target.textbookId && target.lessonId && target.reviewRoundIndex >= 0) {
-        nextTextbooks = prev.textbooks.map((tb) => {
+        nextTextbooks = nextTextbooks.map((tb) => {
           if (tb.id !== target.textbookId) return tb;
           const arr = getNormalizedLessonReviews(tb, target.lessonId);
           const updatedArr = arr.map((item, idx) =>
@@ -414,7 +538,7 @@ export default function App() {
       // 3) [부교재 목차] 할 일 -> 부교재 해당 단계 체크리스트 동기화
       if (target.textbookId && target.checklistItemId) {
         const stageKey = target.studyType === '복습' ? 'review' : 'solve';
-        nextTextbooks = prev.textbooks.map((tb) => {
+        nextTextbooks = nextTextbooks.map((tb) => {
           if (tb.id !== target.textbookId) return tb;
           const stages = tb.stages || createEmptyStages();
           const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
@@ -450,7 +574,7 @@ export default function App() {
         if (nextCompleted) {
           const newLogId = uid('rl');
           nextCreatedRangeLogId = newLogId;
-          nextTextbooks = prev.textbooks.map((tb) => {
+          nextTextbooks = nextTextbooks.map((tb) => {
             if (tb.id !== target.textbookId) return tb;
             const stages = tb.stages || createEmptyStages();
             const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
@@ -477,7 +601,7 @@ export default function App() {
         } else if (target.createdRangeLogId) {
           const removeId = target.createdRangeLogId;
           nextCreatedRangeLogId = '';
-          nextTextbooks = prev.textbooks.map((tb) => {
+          nextTextbooks = nextTextbooks.map((tb) => {
             if (tb.id !== target.textbookId) return tb;
             const stages = tb.stages || createEmptyStages();
             const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
@@ -495,6 +619,10 @@ export default function App() {
         }
       }
 
+      if (completedSessionToAppend) {
+        nextStudySessions = [completedSessionToAppend, ...nextStudySessions];
+      }
+
       const nextTasks = prev.studyTasks.map((t) =>
         t.id === taskId
           ? {
@@ -502,6 +630,7 @@ export default function App() {
               completed: nextCompleted,
               completedAt: nextCompleted ? today : '',
               createdRangeLogId: nextCreatedRangeLogId,
+              createdStudySessionId: nextCreatedStudySessionId,
             }
           : t
       );
@@ -511,11 +640,16 @@ export default function App() {
         courses: nextCourses,
         textbooks: nextTextbooks,
         studyTasks: nextTasks,
+        studySessions: nextStudySessions,
       };
     });
   };
 
   const handleDeleteTask = (taskId) => {
+    setPausedTaskIds((prev) => prev.filter((id) => id !== taskId));
+    if (activeTimer?.taskId === taskId) {
+      setActiveTimer(null);
+    }
     setState((prev) => ({
       ...prev,
       studyTasks: prev.studyTasks.filter((t) => t.id !== taskId),
@@ -589,6 +723,7 @@ export default function App() {
         completed: false,
         completedAt: '',
         createdRangeLogId: '',
+        createdStudySessionId: '',
       }));
 
       return {
@@ -638,6 +773,7 @@ export default function App() {
       weeks: lessons.length,
       showWeeksBadge: false,
       deliveryType: deliveryType || 'offline',
+      lessonDurationMin: 0,
       order: maxOrder + 1,
       lessons,
       startDate: '',
@@ -664,6 +800,7 @@ export default function App() {
         nextTextbooks = prev.textbooks.map((tb) => {
           if (tb.courseId !== courseId || tb.role === 'sub') return tb;
           const rounds = tb.reviewRounds || getDefaultReviewRounds(tb.subjectId);
+          const prepRounds = getPrepRoundsForTextbook(tb);
           const targetLessons =
             targetCourse?.hasSeparateProbTrack && isProbTrackTextbook(tb)
               ? targetCourse.probLessons || []
@@ -675,6 +812,15 @@ export default function App() {
               rounds,
               targetLessons
             ),
+            ...(prepRounds > 0
+              ? {
+                  lessonPreps: normalizeLessonPrepsMap(
+                    tb.lessonPreps,
+                    prepRounds,
+                    targetLessons
+                  ),
+                }
+              : {}),
           };
         });
       }
@@ -684,13 +830,19 @@ export default function App() {
   };
 
   const handleAddTextbook = (payload) => {
-    const rounds =
-      payload.role === 'sub'
-        ? 1
-        : Math.max(
-            1,
-            Number(payload.reviewRounds) || getDefaultReviewRounds(payload.subjectId)
-          );
+    const isSub = payload.role === 'sub';
+    const rounds = isSub
+      ? 1
+      : Math.max(
+          1,
+          Number(payload.reviewRounds) || getDefaultReviewRounds(payload.subjectId)
+        );
+    const prepRounds =
+      !isSub && payload.subjectId === 'sub_kor'
+        ? payload.prepRounds !== undefined
+          ? Math.max(0, Math.min(10, Math.floor(Number(payload.prepRounds) || 0)))
+          : getDefaultPrepRounds(payload.subjectId)
+        : 0;
     const linkedCourse = payload.courseId
       ? state.courses.find((c) => c.id === payload.courseId)
       : null;
@@ -709,15 +861,20 @@ export default function App() {
       courseId: payload.courseId || '',
       mathSubSubject:
         payload.subjectId === 'sub_math' ? payload.mathSubSubject || '대수' : '',
-      role: payload.role === 'sub' ? 'sub' : 'main',
+      role: isSub ? 'sub' : 'main',
       title: payload.title,
       unitType: payload.unitType || '쪽',
       totalAmount: Math.max(1, Number(payload.totalAmount) || 100),
       targetDate: payload.targetDate || '',
       memo: '',
+      prepRounds,
       reviewRounds: rounds,
+      lessonPreps:
+        !isSub && prepRounds > 0 && linkedCourse
+          ? normalizeLessonPrepsMap({}, prepRounds, initialLessons)
+          : {},
       lessonReviews:
-        payload.role !== 'sub' && linkedCourse
+        !isSub && linkedCourse
           ? normalizeLessonReviewsMap({}, rounds, initialLessons)
           : {},
       stages: createEmptyStages(),
@@ -737,7 +894,8 @@ export default function App() {
         const merged = { ...tb, ...patch };
         const needsReNorm =
           merged.role !== 'sub' &&
-          (patch.reviewRounds !== undefined ||
+          (patch.prepRounds !== undefined ||
+            patch.reviewRounds !== undefined ||
             patch.courseId !== undefined ||
             patch.mathSubSubject !== undefined ||
             patch.role === 'main');
@@ -755,6 +913,13 @@ export default function App() {
             merged.reviewRounds || getDefaultReviewRounds(merged.subjectId),
             targetLessons
           );
+          if (merged.subjectId === 'sub_kor') {
+            merged.lessonPreps = normalizeLessonPrepsMap(
+              merged.lessonPreps,
+              getPrepRoundsForTextbook(merged),
+              targetLessons
+            );
+          }
         }
         return merged;
       }),
@@ -772,6 +937,30 @@ export default function App() {
   };
 
   // --- 타이머 & 공부 세션 핸들러 ---
+  const commitActiveTimerSession = (timer, memo = '') => {
+    if (!timer) return;
+    const finalSec = computeTimerElapsed(timer);
+    if (finalSec > 0) {
+      const newSession = {
+        id: uid('sess'),
+        date: getKstToday(),
+        subjectId: timer.subjectId,
+        taskId: timer.taskId || '',
+        title: timer.title,
+        studyType: timer.studyType || '',
+        durationSec: finalSec,
+        source: 'timer',
+        startedAt: timer.startedAt || '',
+        endedAt: getKstTimeNow(),
+        memo: typeof memo === 'string' ? memo : '',
+      };
+      setState((prev) => ({
+        ...prev,
+        studySessions: [newSession, ...prev.studySessions],
+      }));
+    }
+  };
+
   const startNewTimerNow = (payload) => {
     setActiveTimer({
       subjectId: payload.subjectId,
@@ -787,15 +976,42 @@ export default function App() {
 
   const handleRequestStartTimer = (payload) => {
     if (activeTimer) {
+      // 현재 상단 타임박스에 잡혀 있는 같은 할 일을 다시 누른 경우
       if (payload.taskId && activeTimer.taskId === payload.taskId) {
+        if (!activeTimer.isRunning) {
+          setActiveTimer((prev) =>
+            prev ? { ...prev, lastResumedMs: Date.now(), isRunning: true } : null
+          );
+        }
         if (!payload.stayOnPage) {
           setActiveTextbookId('');
           setActiveTab('timer');
         }
         return;
       }
-      setPendingTimerPayload(payload);
+
+      // 다른 할 일을 중도에 시작(또는 재개)하는 경우: 팝업 없이 즉시 전환
+      const prevTaskId = activeTimer.taskId || '';
+      commitActiveTimerSession(activeTimer, '');
+
+      setPausedTaskIds((prev) => {
+        let next = prev.filter((id) => id !== payload.taskId);
+        if (prevTaskId && !next.includes(prevTaskId)) {
+          next = [...next, prevTaskId];
+        }
+        return next;
+      });
+
+      startNewTimerNow(payload);
+      if (!payload.stayOnPage) {
+        setActiveTextbookId('');
+        setActiveTab('timer');
+      }
       return;
+    }
+
+    if (payload.taskId) {
+      setPausedTaskIds((prev) => prev.filter((id) => id !== payload.taskId));
     }
     startNewTimerNow(payload);
     if (!payload.stayOnPage) {
@@ -824,25 +1040,10 @@ export default function App() {
 
   const handleSaveFinishTimer = (memo = '') => {
     if (!activeTimer) return;
-    const finalSec = computeTimerElapsed(activeTimer);
-    if (finalSec > 0) {
-      const newSession = {
-        id: uid('sess'),
-        date: getKstToday(),
-        subjectId: activeTimer.subjectId,
-        taskId: activeTimer.taskId || '',
-        title: activeTimer.title,
-        studyType: activeTimer.studyType || '',
-        durationSec: finalSec,
-        source: 'timer',
-        startedAt: activeTimer.startedAt || '',
-        endedAt: getKstTimeNow(),
-        memo: typeof memo === 'string' ? memo : '',
-      };
-      setState((prev) => ({
-        ...prev,
-        studySessions: [newSession, ...prev.studySessions],
-      }));
+    const finishedTaskId = activeTimer.taskId || '';
+    commitActiveTimerSession(activeTimer, memo);
+    if (finishedTaskId) {
+      setPausedTaskIds((prev) => prev.filter((id) => id !== finishedTaskId));
     }
     setActiveTimer(null);
   };
@@ -1004,7 +1205,7 @@ export default function App() {
         {showFloatingTimer && (
           <FloatingMiniTimerBar
             activeTimer={activeTimer}
-            elapsedSec={elapsedSec}
+            elapsedSec={displayElapsedSec}
             subjects={state.subjects}
             onTogglePause={handleTogglePauseTimer}
             onSaveFinish={() => handleSaveFinishTimer('')}
@@ -1034,6 +1235,7 @@ export default function App() {
                 <TodayTasksView
                   state={state}
                   activeTimer={activeTimer}
+                  pausedTaskIds={pausedTaskIds}
                   onAddTask={handleAddTask}
                   onToggleTask={handleToggleTask}
                   onDeleteTask={handleDeleteTask}
@@ -1095,7 +1297,7 @@ export default function App() {
                 <StudyTimerView
                   state={state}
                   activeTimer={activeTimer}
-                  elapsedSec={elapsedSec}
+                  elapsedSec={displayElapsedSec}
                   onStartTimer={startNewTimerNow}
                   onTogglePauseTimer={handleTogglePauseTimer}
                   onSaveFinishTimer={handleSaveFinishTimer}
@@ -1151,44 +1353,6 @@ export default function App() {
           onClose={() => setShowBackupModal(false)}
           onRestoreState={handleRestoreState}
         />
-      )}
-
-      {/* 실행 중인 타이머 교체 확인 모달 */}
-      {pendingTimerPayload && (
-        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-          <div className="max-w-sm w-full bg-white rounded-2xl border border-slate-300 p-5 space-y-3 shadow-xl text-xs text-black">
-            <h3 className="text-sm font-bold text-black">이미 측정 중인 타이머가 있습니다</h3>
-            <p className="text-black/80 leading-relaxed">
-              현재 진행 중인 <span className="font-bold text-black">{activeTimer?.title}</span>{' '}
-              기록을 저장하고, 새로 선택한 항목으로 타이머를 시작할까요?
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setPendingTimerPayload(null)}
-                className="h-9 px-3.5 rounded-xl border border-slate-300 font-semibold text-black"
-              >
-                취소
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next = pendingTimerPayload;
-                  handleSaveFinishTimer('');
-                  startNewTimerNow(next);
-                  setPendingTimerPayload(null);
-                  if (!next.stayOnPage) {
-                    setActiveTextbookId('');
-                    setActiveTab('timer');
-                  }
-                }}
-                className="h-9 px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold"
-              >
-                저장 후 새로 시작
-              </button>
-            </div>
-          </div>
-        </div>
       )}
     </div>
   );

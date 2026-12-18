@@ -20,8 +20,11 @@ import {
   getCourseDisplayLabel,
   getCourseLessonsForTextbook,
   isProbTrackTextbook,
+  isKoreanMainTextbook,
+  getPrepRoundsForTextbook,
   getLessonRangeForTextbook,
   getNextRoundForLesson,
+  getNormalizedLessonPreps,
   getNormalizedLessonReviews,
 } from '../utils/progressEngine';
 
@@ -51,6 +54,8 @@ export default function TextbookDetailView({
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const isMainTextbook = textbook.role !== 'sub';
+  const isKoreanMain = isKoreanMainTextbook(textbook);
+  const prepRounds = getPrepRoundsForTextbook(textbook);
   const reviewRounds = Math.max(
     1,
     Math.floor(Number(textbook.reviewRounds) || getDefaultReviewRounds(textbook.subjectId))
@@ -78,6 +83,22 @@ export default function TextbookDetailView({
   const showToast = (msg) => {
     setToastMsg(msg);
     setTimeout(() => setToastMsg(''), 2500);
+  };
+
+  const handleToggleMainPrepRound = (lessonId, roundIndex) => {
+    const today = getKstToday();
+    const arr = getNormalizedLessonPreps(textbook, lessonId);
+    const nextArr = arr.map((item, idx) =>
+      idx === roundIndex
+        ? { completed: !item.completed, completedAt: !item.completed ? today : '' }
+        : item
+    );
+    onUpdateTextbook(textbook.id, {
+      lessonPreps: {
+        ...(textbook.lessonPreps || {}),
+        [lessonId]: nextArr,
+      },
+    });
   };
 
   const handleToggleMainReviewRound = (lessonId, roundIndex) => {
@@ -332,6 +353,27 @@ export default function TextbookDetailView({
             </div>
           </div>
 
+          {isMainTextbook && isKoreanMain && (
+            <div>
+              <label className="block text-[11px] font-semibold text-black mb-1">예습 목표 횟수</label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  value={prepRounds}
+                  onChange={(e) =>
+                    onUpdateTextbook(textbook.id, {
+                      prepRounds: Math.max(0, Math.min(10, Math.floor(Number(e.target.value) || 0))),
+                    })
+                  }
+                  className="w-full h-9 px-2.5 rounded-xl border border-slate-300 font-mono text-xs text-black"
+                />
+                <span className="text-black shrink-0">회</span>
+              </div>
+            </div>
+          )}
+
           {isMainTextbook ? (
             <div>
               <label className="block text-[11px] font-semibold text-black mb-1">복습 목표 횟수</label>
@@ -421,20 +463,33 @@ export default function TextbookDetailView({
         </div>
       </section>
 
-      {/* 본교재: 복습 전용 차수별 관리표 */}
+      {/* 본교재: 예습(국어) · 복습 차수별 관리표 */}
       {isMainTextbook ? (
         <section className="rounded-2xl border border-slate-300 bg-white p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
             <div className="flex items-center gap-2">
               <span className="px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-300 text-black text-xs font-bold">
-                본교재 복습 전용 ({Math.round(mainEval.pct)}%)
+                {isKoreanMain && prepRounds > 0 ? '본교재 예습 · 복습 전용' : '본교재 복습 전용'} (
+                {Math.round(mainEval.pct)}%)
               </span>
               <span className="text-xs text-black/70">
                 강좌 수업 차수 및 페이지 범위와 자동 연동됩니다
               </span>
             </div>
             <div className="text-xs font-mono font-bold text-black">
-              누적 복습 {mainEval.completedAmount} / {mainEval.totalAmount}회
+              {isKoreanMain && prepRounds > 0 ? (
+                <>
+                  누적 {mainEval.completedAmount} / {mainEval.totalAmount}회
+                  <span className="ml-1.5 text-[11px] font-normal text-black/65">
+                    (예습 {mainEval.prepCompleted}/{mainEval.prepTotal} · 복습{' '}
+                    {mainEval.reviewCompleted}/{mainEval.reviewTotal})
+                  </span>
+                </>
+              ) : (
+                <>
+                  누적 복습 {mainEval.completedAmount} / {mainEval.totalAmount}회
+                </>
+              )}
             </div>
           </div>
 
@@ -457,9 +512,13 @@ export default function TextbookDetailView({
             <div className="divide-y divide-slate-200 border border-slate-300 rounded-xl overflow-hidden">
               {lessons.map((les) => {
                 const matchedRange = getLessonRangeForTextbook(les, textbook);
+                const prepArr = getNormalizedLessonPreps(textbook, les.id);
                 const reviewArr = getNormalizedLessonReviews(textbook, les.id);
                 const nextRound = getNextRoundForLesson(textbook, les.id);
-                const doneCount = reviewArr.filter((r) => r.completed).length;
+                const doneCount =
+                  prepArr.filter((r) => r.completed).length +
+                  reviewArr.filter((r) => r.completed).length;
+                const rowTotalRounds = prepArr.length + reviewArr.length;
 
                 return (
                   <div
@@ -490,64 +549,152 @@ export default function TextbookDetailView({
                       />
                     </div>
 
-                    <div className="grid grid-cols-5 gap-1.5 flex-1 max-w-md">
-                      {reviewArr.map((rev, rIdx) => (
-                        <button
-                          key={rIdx}
-                          type="button"
-                          onClick={() => handleToggleMainReviewRound(les.id, rIdx)}
-                          className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors flex flex-col items-center justify-center ${
-                            rev.completed
-                              ? 'border-black bg-slate-100 text-black'
-                              : 'border-slate-300 bg-white text-black/70 hover:bg-slate-50'
-                          }`}
-                        >
-                          <div className="flex items-center gap-1">
-                            <span
-                              className={`w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 ${
-                                rev.completed
-                                  ? 'bg-black text-white'
-                                  : 'border border-slate-400 bg-white'
-                              }`}
-                            >
-                              {rev.completed && <Check className="w-2.5 h-2.5" />}
-                            </span>
-                            <span>복습{rIdx + 1}</span>
-                          </div>
-                          {rev.completed && rev.completedAt && (
-                            <span className="font-mono text-[9px] text-black mt-0.5">
-                              {rev.completedAt.slice(5)}
-                            </span>
-                          )}
-                        </button>
-                      ))}
-                    </div>
+                    {prepArr.length > 0 ? (
+                      <div className="flex flex-wrap items-stretch gap-1.5 flex-1">
+                        {prepArr.map((prep, pIdx) => (
+                          <button
+                            key={`prep_${pIdx}`}
+                            type="button"
+                            onClick={() => handleToggleMainPrepRound(les.id, pIdx)}
+                            className={`min-w-[70px] px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors flex flex-col items-center justify-center ${
+                              prep.completed
+                                ? 'border-black bg-slate-100 text-black'
+                                : 'border-slate-300 bg-white text-black/70 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 ${
+                                  prep.completed
+                                    ? 'bg-black text-white'
+                                    : 'border border-slate-400 bg-white'
+                                }`}
+                              >
+                                {prep.completed && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span>예습{pIdx + 1}</span>
+                            </div>
+                            {prep.completed && prep.completedAt && (
+                              <span className="font-mono text-[9px] text-black mt-0.5">
+                                {prep.completedAt.slice(5)}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+
+                        {/* 예습·복습 사이 얇은 검정 구분선 (블록보다 위아래로 조금 돌출) */}
+                        <span
+                          aria-hidden="true"
+                          className="w-px bg-black -my-1.5 mx-1 self-stretch shrink-0"
+                        />
+
+                        {reviewArr.map((rev, rIdx) => (
+                          <button
+                            key={`rev_${rIdx}`}
+                            type="button"
+                            onClick={() => handleToggleMainReviewRound(les.id, rIdx)}
+                            className={`min-w-[70px] px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors flex flex-col items-center justify-center ${
+                              rev.completed
+                                ? 'border-black bg-slate-100 text-black'
+                                : 'border-slate-300 bg-white text-black/70 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 ${
+                                  rev.completed
+                                    ? 'bg-black text-white'
+                                    : 'border border-slate-400 bg-white'
+                                }`}
+                              >
+                                {rev.completed && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span>복습{rIdx + 1}</span>
+                            </div>
+                            {rev.completed && rev.completedAt && (
+                              <span className="font-mono text-[9px] text-black mt-0.5">
+                                {rev.completedAt.slice(5)}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-5 gap-1.5 flex-1 max-w-md">
+                        {reviewArr.map((rev, rIdx) => (
+                          <button
+                            key={rIdx}
+                            type="button"
+                            onClick={() => handleToggleMainReviewRound(les.id, rIdx)}
+                            className={`px-2 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors flex flex-col items-center justify-center ${
+                              rev.completed
+                                ? 'border-black bg-slate-100 text-black'
+                                : 'border-slate-300 bg-white text-black/70 hover:bg-slate-50'
+                            }`}
+                          >
+                            <div className="flex items-center gap-1">
+                              <span
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center shrink-0 ${
+                                  rev.completed
+                                    ? 'bg-black text-white'
+                                    : 'border border-slate-400 bg-white'
+                                }`}
+                              >
+                                {rev.completed && <Check className="w-2.5 h-2.5" />}
+                              </span>
+                              <span>복습{rIdx + 1}</span>
+                            </div>
+                            {rev.completed && rev.completedAt && (
+                              <span className="font-mono text-[9px] text-black mt-0.5">
+                                {rev.completedAt.slice(5)}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="flex items-center gap-2 shrink-0 self-end lg:self-center">
                       <span className="font-mono text-xs font-bold text-black">
-                        {doneCount}/{reviewRounds}
+                        {doneCount}/{rowTotalRounds}
                       </span>
                       {!nextRound.allDone && (
                         <button
                           type="button"
                           onClick={() => {
                             const rangePart = matchedRange ? ` (${matchedRange})` : '';
-                            onSendToTodayTask({
-                              subjectId: textbook.subjectId,
-                              courseId: textbook.courseId,
-                              textbookId: textbook.id,
-                              lessonId: les.id,
-                              reviewRoundIndex: nextRound.roundIndex,
-                              studyType: '복습',
-                              title: `[복습${nextRound.roundNumber}] ${textbook.title} · ${les.number}${unitLabel}${rangePart}`,
-                            });
-                            showToast(
-                              `${les.number}${unitLabel} 복습${nextRound.roundNumber} 항목이 오늘의 할 일에 추가되었습니다.`
-                            );
+                            if (nextRound.kind === 'prep') {
+                              onSendToTodayTask({
+                                subjectId: textbook.subjectId,
+                                courseId: textbook.courseId,
+                                textbookId: textbook.id,
+                                lessonId: les.id,
+                                prepRoundIndex: nextRound.roundIndex,
+                                studyType: '예습',
+                                title: `[예습${nextRound.roundNumber}] ${textbook.title} · ${les.number}${unitLabel}${rangePart}`,
+                              });
+                              showToast(
+                                `${les.number}${unitLabel} 예습${nextRound.roundNumber} 항목이 오늘의 할 일에 추가되었습니다.`
+                              );
+                            } else {
+                              onSendToTodayTask({
+                                subjectId: textbook.subjectId,
+                                courseId: textbook.courseId,
+                                textbookId: textbook.id,
+                                lessonId: les.id,
+                                reviewRoundIndex: nextRound.roundIndex,
+                                studyType: '복습',
+                                title: `[복습${nextRound.roundNumber}] ${textbook.title} · ${les.number}${unitLabel}${rangePart}`,
+                              });
+                              showToast(
+                                `${les.number}${unitLabel} 복습${nextRound.roundNumber} 항목이 오늘의 할 일에 추가되었습니다.`
+                              );
+                            }
                           }}
                           className="h-8 px-2.5 rounded-lg bg-slate-100 border border-slate-300 text-black text-[11px] font-semibold hover:bg-slate-200"
                         >
-                          + 복습{nextRound.roundNumber} 할 일
+                          + {nextRound.kind === 'prep' ? '예습' : '복습'}
+                          {nextRound.roundNumber} 할 일
                         </button>
                       )}
                     </div>

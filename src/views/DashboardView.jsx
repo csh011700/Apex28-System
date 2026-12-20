@@ -64,11 +64,65 @@ const ROUND_BLUE_PALETTE = [
   '#818cf8',
 ];
 
+// 일간·월별 히트맵 컬러 스케일 (피치/오렌지/브라운 단계)
+const HEATMAP_LEVELS = [
+  { minHours: 0, bg: '#ffffff', label: '0' },
+  { minHours: 0.0001, bg: '#f9e6da', label: '0+' },
+  { minHours: 4, bg: '#f0b892', label: '4+' },
+  { minHours: 7, bg: '#e69463', label: '7+' },
+  { minHours: 10, bg: '#a86b4a', label: '10' },
+  { minHours: 12, bg: '#6e422b', label: '12' },
+];
+
+// 분기별 히트맵 주간 합산 시간 기준 (시간 단위)
+const WEEKLY_HEATMAP_HOURS = {
+  level2: 20,
+  level3: 40,
+  level4: 60,
+  level5: 80,
+};
+
+function getHeatmapBgByHours(hours) {
+  if (!hours || hours <= 0) return '#ffffff';
+  if (hours >= 12) return '#6e422b';
+  if (hours >= 10) return '#a86b4a';
+  if (hours >= 7) return '#e69463';
+  if (hours >= 4) return '#f0b892';
+  return '#f9e6da';
+}
+
+function getHeatmapBgBySeconds(sec) {
+  return getHeatmapBgByHours((Number(sec) || 0) / 3600);
+}
+
+function getWeeklyHeatmapBgByHours(totalHours) {
+  if (!totalHours || totalHours <= 0) return '#ffffff';
+  if (totalHours >= WEEKLY_HEATMAP_HOURS.level5) return '#6e422b';
+  if (totalHours >= WEEKLY_HEATMAP_HOURS.level4) return '#a86b4a';
+  if (totalHours >= WEEKLY_HEATMAP_HOURS.level3) return '#e69463';
+  if (totalHours >= WEEKLY_HEATMAP_HOURS.level2) return '#f0b892';
+  return '#f9e6da';
+}
+
 function parseYmdUtcMs(ymd) {
   if (!ymd || typeof ymd !== 'string') return NaN;
   const parts = ymd.split('-').map(Number);
   if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return NaN;
   return Date.UTC(parts[0], parts[1] - 1, parts[2]);
+}
+
+function formatYmdFromUtcMs(ms) {
+  const d = new Date(ms);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(
+    2,
+    '0'
+  )}-${String(d.getUTCDate()).padStart(2, '0')}`;
+}
+
+function addDaysUtcYmd(ymd, deltaDays) {
+  const ms = parseYmdUtcMs(ymd);
+  if (!Number.isFinite(ms)) return ymd;
+  return formatYmdFromUtcMs(ms + deltaDays * 86400000);
 }
 
 function diffDaysInclusive(startYmd, endYmd) {
@@ -88,7 +142,9 @@ function getYearMonthFromYmd(ymd) {
 }
 
 function formatYmdParts(year, monthIdx, day) {
-  return `${year}-${String(monthIdx + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  return `${year}-${String(monthIdx + 1).padStart(2, '0')}-${String(
+    day
+  ).padStart(2, '0')}`;
 }
 
 function formatDurationColon(totalSec) {
@@ -99,6 +155,30 @@ function formatDurationColon(totalSec) {
   const h = Math.floor(totalMin / 60);
   const m = totalMin % 60;
   return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+function formatHeatmapDayTime(totalSec) {
+  const safe = Math.max(0, Math.round(Number(totalSec) || 0));
+  const totalMin = Math.floor(safe / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${h}:${String(m).padStart(2, '0')}`;
+}
+
+function formatDurationHms(totalSec) {
+  const safe = Math.max(0, Math.round(Number(totalSec) || 0));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function formatDurationHmSummary(totalSec) {
+  const safe = Math.max(0, Math.round(Number(totalSec) || 0));
+  const totalMin = Math.floor(safe / 60);
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return `${h}H ${m}M`;
 }
 
 function formatDurationKorean(totalSec) {
@@ -117,6 +197,12 @@ function formatDotDate(ymd) {
   return ymd ? String(ymd).replace(/-/g, '.') : '';
 }
 
+function formatShortMonthDay(ymd) {
+  const parts = String(ymd || '').split('-').map(Number);
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return ymd || '';
+  return `${parts[1]}. ${parts[2]} ~`;
+}
+
 function formatPctLabel(pct, sec) {
   if (sec <= 0) return '0%';
   const rounded = Math.round(pct);
@@ -124,7 +210,6 @@ function formatPctLabel(pct, sec) {
   return `${rounded}%`;
 }
 
-// 슬라이스 배경색 밝기에 따라 글자색 자동 결정
 function getContrastTextColor(hex) {
   const cleaned = String(hex || '#1d4ed8').replace('#', '').trim();
   if (cleaned.length !== 6) return '#ffffff';
@@ -150,7 +235,6 @@ function getReviewRoundsForTextbookSafe(tb) {
   return Number.isFinite(raw) && raw >= 0 ? raw : 0;
 }
 
-// 극좌표 → SVG 직교좌표 (12시 방향 = 0도, 시계방향)
 function polarToCartesian(cx, cy, r, angleDeg) {
   const rad = ((angleDeg - 90) * Math.PI) / 180;
   return {
@@ -175,7 +259,6 @@ function describeDonutSlice(cx, cy, outerR, innerR, startDeg, endDeg) {
   ].join(' ');
 }
 
-// 세션 메타데이터 · 연결 할 일 · 강좌/교재/제목 역추적으로 유형, 회차, 선생님 통합 분류
 function classifySession(session, lookups) {
   const {
     taskMap,
@@ -191,7 +274,6 @@ function classifySession(session, lookups) {
   const title = String(session.title || task?.title || '').trim();
   const subId = session.subjectId || task?.subjectId || '';
 
-  // 1) 교재 역추적
   let textbookId = session.textbookId || task?.textbookId || '';
   let textbook = textbookId ? textbookMap.get(textbookId) || null : null;
 
@@ -206,7 +288,6 @@ function classifySession(session, lookups) {
 
   const textbookRole = session.textbookRole || textbook?.role || '';
 
-  // 2) 강좌 및 선생님 역추적
   let courseId = session.courseId || task?.courseId || textbook?.courseId || '';
   let course = courseId ? courseMap.get(courseId) || null : null;
 
@@ -248,8 +329,6 @@ function classifySession(session, lookups) {
       ? task.prepRoundIndex
       : -1;
 
-  // 3) 공부유형 및 회차 판별
-  // (a) 수업 (현강 + 인강 통합)
   if (rawType === '수업' || rawType === '인강') {
     return {
       studyTypeKey: '수업',
@@ -261,7 +340,6 @@ function classifySession(session, lookups) {
     };
   }
 
-  // (b) 본교재 복습 판별
   if (reviewRoundIndex >= 0) {
     return {
       studyTypeKey: '본교재 복습',
@@ -297,7 +375,6 @@ function classifySession(session, lookups) {
     };
   }
 
-  // (c) 본교재 예습 판별
   if (prepRoundIndex >= 0) {
     return {
       studyTypeKey: '본교재 예습',
@@ -344,7 +421,6 @@ function classifySession(session, lookups) {
     };
   }
 
-  // (d) 기타 복습 / 기타 예습 / 문제풀이 / 자유 / 커스텀 유형
   if (rawType === '복습') {
     return {
       studyTypeKey: '기타 복습',
@@ -399,7 +475,6 @@ function classifySession(session, lookups) {
   };
 }
 
-// 기간 직접 선택 달력 모달
 function DateRangePickerModal({
   today,
   initialStart,
@@ -447,13 +522,11 @@ function DateRangePickerModal({
   };
 
   const handleDayClick = (ymd) => {
-    // 1번째 클릭이거나 이미 구간 선택이 끝난 상태 -> 새로 시작일 지정
     if (!draftStart || (draftStart && draftEnd)) {
       setDraftStart(ymd);
       setDraftEnd('');
       return;
     }
-    // 2번째 클릭 -> 시작/종료 순서 자동 정렬
     if (ymd < draftStart) {
       setDraftEnd(draftStart);
       setDraftStart(ymd);
@@ -491,7 +564,6 @@ function DateRangePickerModal({
           </button>
         </div>
 
-        {/* 월 이동 헤더 */}
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -514,7 +586,6 @@ function DateRangePickerModal({
           </button>
         </div>
 
-        {/* 요일 헤더 + 날짜 그리드 */}
         <div>
           <div className="grid grid-cols-7 mb-1">
             {WEEKDAY_LABELS.map((w, idx) => (
@@ -543,15 +614,11 @@ function DateRangePickerModal({
               const isEnd = Boolean(draftEnd && ymd === draftEnd);
               const isSingle = isStart && (!draftEnd || draftStart === draftEnd);
               const isInRange = Boolean(
-                draftStart &&
-                  draftEnd &&
-                  ymd > draftStart &&
-                  ymd < draftEnd
+                draftStart && draftEnd && ymd > draftStart && ymd < draftEnd
               );
               const isToday = ymd === today;
               const weekday = idx % 7;
 
-              // 사이 기간 배경 연결 바
               const showRangeTrack = Boolean(
                 draftStart &&
                   draftEnd &&
@@ -603,7 +670,6 @@ function DateRangePickerModal({
           </div>
         </div>
 
-        {/* 선택 구간 요약 + 취소/확인 버튼 */}
         <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
           <div className="text-[11px] font-mono font-bold text-black/75 min-w-0 truncate">
             {draftStart ? (
@@ -642,7 +708,396 @@ function DateRangePickerModal({
   );
 }
 
-// 공통 도넛 원그래프 + 우측 시간·비율 범례 카드
+// 1) 일간 히트맵 (월별 달력 형태)
+function DailyHeatmapCard({ today, dailySecMap }) {
+  const init = getYearMonthFromYmd(today);
+  const [year, setYear] = useState(init.year);
+  const [month, setMonth] = useState(init.month);
+
+  const moveMonth = (delta) => {
+    let nextM = month + delta;
+    let nextY = year;
+    if (nextM < 0) {
+      nextM = 11;
+      nextY -= 1;
+    } else if (nextM > 11) {
+      nextM = 0;
+      nextY += 1;
+    }
+    setYear(nextY);
+    setMonth(nextM);
+  };
+
+  const { cells, monthTotalSec } = useMemo(() => {
+    const firstWeekday = new Date(Date.UTC(year, month, 1)).getUTCDay();
+    const daysInMonth = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+    const prevMonthDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
+
+    const prevYear = month === 0 ? year - 1 : year;
+    const prevMonth = month === 0 ? 11 : month - 1;
+    const nextYear = month === 11 ? year + 1 : year;
+    const nextMonth = month === 11 ? 0 : month + 1;
+
+    const list = [];
+
+    for (let i = firstWeekday - 1; i >= 0; i -= 1) {
+      const day = prevMonthDays - i;
+      const ymd = formatYmdParts(prevYear, prevMonth, day);
+      list.push({
+        day,
+        ymd,
+        inMonth: false,
+        sec: dailySecMap.get(ymd) || 0,
+      });
+    }
+
+    let total = 0;
+    for (let d = 1; d <= daysInMonth; d += 1) {
+      const ymd = formatYmdParts(year, month, d);
+      const sec = dailySecMap.get(ymd) || 0;
+      total += sec;
+      list.push({
+        day: d,
+        ymd,
+        inMonth: true,
+        sec,
+      });
+    }
+
+    const remainder = list.length % 7;
+    if (remainder > 0) {
+      const trailing = 7 - remainder;
+      for (let d = 1; d <= trailing; d += 1) {
+        const ymd = formatYmdParts(nextYear, nextMonth, d);
+        list.push({
+          day: d,
+          ymd,
+          inMonth: false,
+          sec: dailySecMap.get(ymd) || 0,
+        });
+      }
+    }
+
+    return { cells: list, monthTotalSec: total };
+  }, [year, month, dailySecMap]);
+
+  return (
+    <div className="rounded-2xl border border-slate-300 bg-white p-3.5 flex flex-col justify-between gap-2.5 shadow-2xs">
+      <div className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => moveMonth(-1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="이전 달"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <div className="text-sm font-black text-black font-mono">
+          {month + 1}월
+        </div>
+        <button
+          type="button"
+          onClick={() => moveMonth(1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="다음 달"
+        >
+          <ChevronRight className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div>
+        <div className="grid grid-cols-7 mb-1">
+          {WEEKDAY_LABELS.map((w) => (
+            <div
+              key={w}
+              className="text-center text-[10px] font-semibold text-black/55 py-0.5"
+            >
+              {w}
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-7 border-t border-l border-slate-200">
+          {cells.map((cell) => {
+            const hasSec = cell.sec > 0;
+            const isToday = cell.ymd === today;
+            const bg = hasSec ? getHeatmapBgBySeconds(cell.sec) : '#ffffff';
+            const isDark = cell.sec >= 10 * 3600;
+
+            return (
+              <div
+                key={cell.ymd}
+                title={`${cell.ymd} · ${formatDurationHms(cell.sec)}`}
+                style={{ backgroundColor: bg }}
+                className={`h-11 border-r border-b border-slate-200 px-0.5 py-0.5 flex flex-col items-center justify-between ${
+                  isToday ? 'ring-1 ring-inset ring-slate-900' : ''
+                }`}
+              >
+                <span
+                  className={`text-[10px] leading-none font-mono ${
+                    isDark
+                      ? 'text-white font-bold'
+                      : cell.inMonth
+                      ? 'text-black/85 font-semibold'
+                      : 'text-black/35'
+                  }`}
+                >
+                  {cell.day}
+                </span>
+                {hasSec ? (
+                  <span
+                    className={`text-[9px] leading-none font-mono tabular-nums ${
+                      isDark
+                        ? 'text-white/95 font-bold'
+                        : 'text-black/80 font-semibold'
+                    }`}
+                  >
+                    {formatHeatmapDayTime(cell.sec)}
+                  </span>
+                ) : (
+                  <span className="h-[9px]" />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="flex items-center justify-between gap-2 pt-0.5 text-[9.5px] font-mono text-black/65">
+        <div className="flex items-center gap-0.5 shrink-0">
+          {HEATMAP_LEVELS.slice(1).map((lvl) => (
+            <span
+              key={lvl.label}
+              className="px-1 py-0.5 border border-slate-200/80 leading-none"
+              style={{
+                backgroundColor: lvl.bg,
+                color: lvl.label === '10' || lvl.label === '12' ? '#fff' : '#111',
+              }}
+            >
+              {lvl.label}
+            </span>
+          ))}
+        </div>
+        <span className="truncate font-semibold text-black/75">
+          {month + 1}월: {formatDurationHmSummary(monthTotalSec)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+// 2) 분기별 히트맵 (주 단위 5열 격자 · 주간 합산 시간 기준 색상)
+function QuarterlyHeatmapCard({ today, dailySecMap }) {
+  const init = getYearMonthFromYmd(today);
+  const [year, setYear] = useState(init.year);
+  const [quarter, setQuarter] = useState(Math.floor(init.month / 3) + 1);
+
+  const moveQuarter = (delta) => {
+    let nextQ = quarter + delta;
+    let nextY = year;
+    if (nextQ < 1) {
+      nextQ = 4;
+      nextY -= 1;
+    } else if (nextQ > 4) {
+      nextQ = 1;
+      nextY += 1;
+    }
+    setYear(nextY);
+    setQuarter(nextQ);
+  };
+
+  const weeks = useMemo(() => {
+    const startMonthIdx = (quarter - 1) * 3;
+    const endMonthIdx = startMonthIdx + 2;
+    const firstDay = formatYmdParts(year, startMonthIdx, 1);
+    const lastDayNum = new Date(
+      Date.UTC(year, endMonthIdx + 1, 0)
+    ).getUTCDate();
+    const lastDay = formatYmdParts(year, endMonthIdx, lastDayNum);
+
+    const firstMs = parseYmdUtcMs(firstDay);
+    const firstWeekday = new Date(firstMs).getUTCDay();
+    const mondayOffset = firstWeekday === 0 ? -6 : 1 - firstWeekday;
+    let cursorStart = addDaysUtcYmd(firstDay, mondayOffset);
+
+    const list = [];
+    while (cursorStart <= lastDay) {
+      const cursorEnd = addDaysUtcYmd(cursorStart, 6);
+      let sec = 0;
+      for (let d = 0; d < 7; d += 1) {
+        const ymd = addDaysUtcYmd(cursorStart, d);
+        sec += dailySecMap.get(ymd) || 0;
+      }
+      const isCurrentWeek = today >= cursorStart && today <= cursorEnd;
+      list.push({
+        startYmd: cursorStart,
+        endYmd: cursorEnd,
+        sec,
+        isCurrentWeek,
+      });
+      cursorStart = addDaysUtcYmd(cursorStart, 7);
+    }
+    return list;
+  }, [year, quarter, dailySecMap, today]);
+
+  return (
+    <div className="rounded-2xl border border-slate-300 bg-white p-3.5 flex flex-col justify-between gap-2.5 shadow-2xs">
+      <div className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => moveQuarter(-1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="이전 분기"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <div className="text-sm font-black text-black font-mono">
+          {year}년 {quarter}분기
+        </div>
+        <button
+          type="button"
+          onClick={() => moveQuarter(1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="다음 분기"
+        >
+          <ChevronRight className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="grid grid-cols-5 border-t border-l border-slate-200 flex-1">
+        {weeks.map((w) => {
+          const totalHours = w.sec / 3600;
+          const bg =
+            w.sec > 0 ? getWeeklyHeatmapBgByHours(totalHours) : '#ffffff';
+          const isDark = totalHours >= WEEKLY_HEATMAP_HOURS.level4;
+
+          return (
+            <div
+              key={w.startYmd}
+              title={`${w.startYmd} ~ ${w.endYmd} · ${formatDurationHms(w.sec)}`}
+              style={{ backgroundColor: bg }}
+              className={`min-h-[78px] border-r border-b border-slate-200 px-1 py-2 flex flex-col items-center justify-between text-center ${
+                w.isCurrentWeek ? 'ring-1 ring-inset ring-slate-900' : ''
+              }`}
+            >
+              <span
+                className={`text-[10px] font-mono leading-tight ${
+                  isDark
+                    ? 'text-white/90 font-semibold'
+                    : 'text-black/65 font-medium'
+                }`}
+              >
+                {formatShortMonthDay(w.startYmd)}
+              </span>
+              {w.sec > 0 ? (
+                <span
+                  className={`text-[10px] font-mono font-bold tabular-nums ${
+                    isDark ? 'text-white' : 'text-black'
+                  }`}
+                >
+                  {formatDurationHms(w.sec)}
+                </span>
+              ) : (
+                <span className="h-3" />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// 3) 월별 히트맵 (연간 12개월 4x3 격자)
+function MonthlyHeatmapCard({ today, dailySecMap }) {
+  const init = getYearMonthFromYmd(today);
+  const [year, setYear] = useState(init.year);
+
+  const months = useMemo(() => {
+    const sums = new Array(12).fill(0);
+    for (const [ymd, sec] of dailySecMap.entries()) {
+      if (!ymd || !ymd.startsWith(`${year}-`)) continue;
+      const mIdx = Number(ymd.slice(5, 7)) - 1;
+      if (mIdx >= 0 && mIdx < 12) {
+        sums[mIdx] += sec;
+      }
+    }
+
+    return sums.map((sec, idx) => {
+      const daysInMonth = new Date(Date.UTC(year, idx + 1, 0)).getUTCDate();
+      const avgHours = sec / daysInMonth / 3600;
+      const isCurrentMonth = year === init.year && idx === init.month;
+      return {
+        month: idx + 1,
+        sec,
+        avgHours,
+        isCurrentMonth,
+      };
+    });
+  }, [year, dailySecMap, init.year, init.month]);
+
+  return (
+    <div className="rounded-2xl border border-slate-300 bg-white p-3.5 flex flex-col justify-between gap-2.5 shadow-2xs">
+      <div className="flex items-center justify-between">
+        <button
+          type="button"
+          onClick={() => setYear((y) => y - 1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="이전 해"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <div className="text-sm font-black text-black font-mono">{year}년</div>
+        <button
+          type="button"
+          onClick={() => setYear((y) => y + 1)}
+          className="p-1 rounded-lg hover:bg-slate-100 text-black/70"
+          aria-label="다음 해"
+        >
+          <ChevronRight className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="grid grid-cols-4 grid-rows-3 border-t border-l border-slate-200 flex-1">
+        {months.map((m) => {
+          const bg = m.sec > 0 ? getHeatmapBgByHours(m.avgHours) : '#ffffff';
+          const isDark = m.avgHours >= 10;
+
+          return (
+            <div
+              key={m.month}
+              title={`${year}년 ${m.month}월 · ${formatDurationHms(m.sec)}`}
+              style={{ backgroundColor: bg }}
+              className={`min-h-[78px] border-r border-b border-slate-200 px-1 py-2 flex flex-col items-center justify-between text-center ${
+                m.isCurrentMonth ? 'ring-1 ring-inset ring-slate-900' : ''
+              }`}
+            >
+              <span
+                className={`text-xs font-semibold ${
+                  isDark ? 'text-white' : 'text-black/85'
+                }`}
+              >
+                {m.month}월
+              </span>
+              {m.sec > 0 ? (
+                <span
+                  className={`text-[10.5px] font-mono font-bold tabular-nums ${
+                    isDark ? 'text-white' : 'text-black'
+                  }`}
+                >
+                  {formatDurationHms(m.sec)}
+                </span>
+              ) : (
+                <span className="h-3.5" />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function DonutStatCard({
   title,
   subtitle,
@@ -710,7 +1165,6 @@ function DonutStatCard({
       </div>
 
       <div className="flex flex-col sm:flex-row items-center gap-5">
-        {/* 좌측 도넛 그래프 */}
         <div className="relative w-48 h-48 shrink-0">
           <svg
             viewBox="0 0 220 220"
@@ -809,7 +1263,6 @@ function DonutStatCard({
             )}
           </svg>
 
-          {/* 도넛 중앙 요약 */}
           <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center px-6">
             {activeItem ? (
               <>
@@ -839,7 +1292,6 @@ function DonutStatCard({
           </div>
         </div>
 
-        {/* 우측 범례: 항목명 + 맨 오른쪽 실제 공부시간 · 비율 */}
         <div className="flex-1 w-full min-w-0 space-y-1.5">
           {items.length === 0 ? (
             <div className="text-xs text-black/55 py-4 text-center sm:text-left">
@@ -906,7 +1358,7 @@ export default function DashboardView({ state }) {
   const today = getKstToday();
   const [selectedSubjectId, setSelectedSubjectId] = useState('all');
   const [selectedInstructorId, setSelectedInstructorId] = useState('all');
-  const [periodKey, setPeriodKey] = useState('7d'); // preset key | 'custom'
+  const [periodKey, setPeriodKey] = useState('7d');
   const [customRange, setCustomRange] = useState({ start: '', end: '' });
   const [periodMenuOpen, setPeriodMenuOpen] = useState(false);
   const [showDatePickerModal, setShowDatePickerModal] = useState(false);
@@ -915,7 +1367,6 @@ export default function DashboardView({ state }) {
 
   const periodMenuRef = useRef(null);
 
-  // 기간 드롭다운 바깥 클릭 시 닫기
   useEffect(() => {
     if (!periodMenuOpen) return;
     const handleOutsideClick = (e) => {
@@ -927,13 +1378,11 @@ export default function DashboardView({ state }) {
     return () => document.removeEventListener('mousedown', handleOutsideClick);
   }, [periodMenuOpen]);
 
-  // 과목 변경 시 선생님 및 본교재 필터 초기화
   useEffect(() => {
     setSelectedInstructorId('all');
     setSelectedMainTextbookFilter('all');
   }, [selectedSubjectId]);
 
-  // 선생님 변경 시 본교재 필터 초기화
   useEffect(() => {
     setSelectedMainTextbookFilter('all');
   }, [selectedInstructorId]);
@@ -972,7 +1421,6 @@ export default function DashboardView({ state }) {
       (selectedSubject.id === 'sub_math' || selectedSubject.name === '수학')
   );
 
-  // 선택 과목에 등록된 선생님 목록 (2명 이상이면 하위 탭 노출)
   const subjectInstructors = useMemo(() => {
     if (!selectedSubject) return [];
     return (state.instructors || []).filter(
@@ -995,7 +1443,6 @@ export default function DashboardView({ state }) {
     );
   }, [showInstructorFilter, subjectInstructors, selectedInstructorId]);
 
-  // 역추적용 Lookup 맵 구성
   const lookups = useMemo(() => {
     const taskMap = new Map((state.studyTasks || []).map((t) => [t.id, t]));
     const courseMap = new Map((state.courses || []).map((c) => [c.id, c]));
@@ -1048,7 +1495,43 @@ export default function DashboardView({ state }) {
     };
   }, [state.studyTasks, state.courses, state.textbooks, state.instructors]);
 
-  // 선택 기간 내 전체 세션
+  // 히트맵용 날짜별 누적 공부시간 (선택 기간과 무관하게 전체 세션 기준)
+  const heatmapDailySecMap = useMemo(() => {
+    const map = new Map();
+    const validInstIds = new Set(subjectInstructors.map((i) => i.id));
+
+    for (const s of state.studySessions || []) {
+      if (!s.date) continue;
+      const dur = Number(s.durationSec) || 0;
+      if (dur <= 0) continue;
+
+      if (selectedSubjectId !== 'all' && s.subjectId !== selectedSubjectId) {
+        continue;
+      }
+
+      if (showInstructorFilter && selectedInstructorId !== 'all') {
+        const meta = classifySession(s, lookups);
+        if (selectedInstructorId === UNASSIGNED_INSTRUCTOR_ID) {
+          if (meta.instructorId && validInstIds.has(meta.instructorId)) {
+            continue;
+          }
+        } else if (meta.instructorId !== selectedInstructorId) {
+          continue;
+        }
+      }
+
+      map.set(s.date, (map.get(s.date) || 0) + dur);
+    }
+    return map;
+  }, [
+    state.studySessions,
+    selectedSubjectId,
+    showInstructorFilter,
+    selectedInstructorId,
+    subjectInstructors,
+    lookups,
+  ]);
+
   const periodSessions = useMemo(() => {
     return (state.studySessions || []).filter((s) => {
       if (!s.date) return false;
@@ -1058,7 +1541,6 @@ export default function DashboardView({ state }) {
     });
   }, [state.studySessions, periodStartDate, periodEndDate]);
 
-  // 선택 과목 기준 분류된 세션 (선생님 필터 적용 전)
   const subjectClassifiedSessions = useMemo(() => {
     const base =
       selectedSubjectId === 'all'
@@ -1072,7 +1554,6 @@ export default function DashboardView({ state }) {
     }));
   }, [periodSessions, selectedSubjectId, lookups]);
 
-  // 선택 과목에 선생님 미연결(자유·단독) 기록이 존재하는지 확인
   const hasUnassignedInstructorSessions = useMemo(() => {
     if (!showInstructorFilter) return false;
     const validInstIds = new Set(subjectInstructors.map((i) => i.id));
@@ -1081,7 +1562,6 @@ export default function DashboardView({ state }) {
     );
   }, [showInstructorFilter, subjectInstructors, subjectClassifiedSessions]);
 
-  // 최종 스코프 세션 (과목 + 선생님 필터 적용)
   const scopedClassifiedSessions = useMemo(() => {
     if (!showInstructorFilter || selectedInstructorId === 'all') {
       return subjectClassifiedSessions;
@@ -1102,7 +1582,6 @@ export default function DashboardView({ state }) {
     subjectClassifiedSessions,
   ]);
 
-  // 총 시간 & 하루 평균 (총 시간 ÷ 선택한 기간 일수)
   const totalSec = useMemo(
     () =>
       scopedClassifiedSessions.reduce((acc, item) => acc + item.durationSec, 0),
@@ -1114,7 +1593,6 @@ export default function DashboardView({ state }) {
     [totalSec, periodDays]
   );
 
-  // [전체] 과목별 비율 데이터 (각 과목 고유 색상)
   const subjectChartItems = useMemo(() => {
     if (selectedSubjectId !== 'all') return [];
     const secBySub = new Map();
@@ -1150,7 +1628,6 @@ export default function DashboardView({ state }) {
     return items.sort((a, b) => b.sec - a.sec);
   }, [selectedSubjectId, periodSessions, state.subjects]);
 
-  // [전체 & 과목별/선생님별 공통] 공부유형 비율 데이터 (블루 계열)
   const studyTypeChartItems = useMemo(() => {
     const secByType = new Map();
     for (const { durationSec, meta } of scopedClassifiedSessions) {
@@ -1187,7 +1664,6 @@ export default function DashboardView({ state }) {
     return items.sort((a, b) => b.sec - a.sec);
   }, [scopedClassifiedSessions]);
 
-  // [수학 전용] 본교재 목록
   const mathMainTextbooks = useMemo(() => {
     if (!isMathSubject || !selectedSubject) return [];
     const allMain = (state.textbooks || []).filter(
@@ -1215,7 +1691,6 @@ export default function DashboardView({ state }) {
     lookups.courseMap,
   ]);
 
-  // [수학 전용] 본교재 복습 회차별 원그래프 데이터 (강좌관리 설정과 동적 연동)
   const { reviewRoundItems, hasReviewChart } = useMemo(() => {
     if (!isMathSubject) {
       return {
@@ -1288,7 +1763,6 @@ export default function DashboardView({ state }) {
     scopedClassifiedSessions,
   ]);
 
-  // 현재 표시 범위 이름 (예: "수학", "국어 · 김동욱", "국어 · 기타(자유·단독)")
   const scopeLabel = useMemo(() => {
     if (!selectedSubject) return '';
     if (selectedInstructor) {
@@ -1323,7 +1797,7 @@ export default function DashboardView({ state }) {
 
   return (
     <div className="space-y-4 text-black">
-      {/* 상단 필터 바: 왼쪽 과목 선택(전체 포함) + 오른쪽 기간 선택 + (선생님 2명 이상 시 하위 선택) */}
+      {/* 상단 필터 바 */}
       <div className="rounded-2xl border border-slate-300 bg-white p-3 sm:p-4 space-y-3 shadow-2xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 max-w-full">
@@ -1374,7 +1848,6 @@ export default function DashboardView({ state }) {
               </span>
             </button>
 
-            {/* 커스텀 기간 선택 드롭다운 (기간 선택 재클릭 시 달력 즉시 오픈) */}
             <div className="relative" ref={periodMenuRef}>
               <button
                 type="button"
@@ -1438,7 +1911,6 @@ export default function DashboardView({ state }) {
           </div>
         </div>
 
-        {/* 선택 과목에 선생님이 2명 이상일 때만 선생님별 선택 탭 표시 */}
         {showInstructorFilter && (
           <div className="pt-2.5 border-t border-slate-200 flex items-center gap-1.5 overflow-x-auto pb-0.5">
             <span className="inline-flex items-center gap-1 text-[11px] font-bold text-black/55 pr-1 shrink-0">
@@ -1496,7 +1968,7 @@ export default function DashboardView({ state }) {
         )}
       </div>
 
-      {/* 공통 요약 카드: 총 시간 / 하루 평균 */}
+      {/* 요약 카드 */}
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div className="rounded-2xl border border-black bg-white p-4 flex items-center justify-between gap-3">
           <div className="flex items-center gap-1.5 text-xs font-bold text-black/75">
@@ -1519,25 +1991,38 @@ export default function DashboardView({ state }) {
         </div>
       </div>
 
-      {/* [전체] 통계 영역 */}
+      {/* 원그래프 + 하단 3등분 히트맵 */}
       {selectedSubjectId === 'all' ? (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <DonutStatCard
-            title="과목별 공부 비율"
-            subtitle="공부유형 무관 · 과목별 전체 공부시간 합산"
-            icon={PieChart}
-            items={subjectChartItems}
-          />
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <DonutStatCard
+              title="과목별 공부 비율"
+              subtitle="공부유형 무관 · 과목별 전체 공부시간 합산"
+              icon={PieChart}
+              items={subjectChartItems}
+            />
 
-          <DonutStatCard
-            title="전과목 공부유형 비율"
-            subtitle="인강은 수업에 포함 · 본교재 복습과 기타 복습 분리 집계"
-            icon={Layers}
-            items={studyTypeChartItems}
-          />
+            <DonutStatCard
+              title="전과목 공부유형 비율"
+              subtitle="인강은 수업에 포함 · 본교재 복습과 기타 복습 분리 집계"
+              icon={Layers}
+              items={studyTypeChartItems}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <DailyHeatmapCard today={today} dailySecMap={heatmapDailySecMap} />
+            <QuarterlyHeatmapCard
+              today={today}
+              dailySecMap={heatmapDailySecMap}
+            />
+            <MonthlyHeatmapCard
+              today={today}
+              dailySecMap={heatmapDailySecMap}
+            />
+          </div>
         </div>
       ) : (
-        /* [과목별 / 선생님별] 통계 영역 */
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <DonutStatCard
             title={`${scopeLabel} 공부유형 비율`}
@@ -1546,7 +2031,6 @@ export default function DashboardView({ state }) {
             items={studyTypeChartItems}
           />
 
-          {/* 본교재 복습 회차별 원그래프는 수학만 표시 */}
           {isMathSubject &&
             (hasReviewChart ? (
               <DonutStatCard
@@ -1571,7 +2055,6 @@ export default function DashboardView({ state }) {
         </div>
       )}
 
-      {/* 기간 직접 선택 달력 모달 */}
       {showDatePickerModal && (
         <DateRangePickerModal
           today={today}

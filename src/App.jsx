@@ -413,7 +413,7 @@ export default function App() {
       let nextCreatedRangeLogId = target.createdRangeLogId || '';
       let nextCreatedStudySessionId = target.createdStudySessionId || '';
 
-      // 1) [수업/인강] 할 일 -> 강좌 차시 완료 동기화 + 수업 러닝타임 자동 합산/차감
+      // 1) [수업/인강] 할 일 -> 강좌 차시 완료 동기화 + 현강만 러닝타임 자동 합산/차감 (인강은 타이머 측정만 반영)
       if (
         (target.studyType === '수업' || target.studyType === '인강') &&
         target.courseId &&
@@ -451,33 +451,33 @@ export default function App() {
 
         if (nextCompleted) {
           const linkedCourse = prev.courses.find((c) => c.id === target.courseId);
-          const trackLessons = linkedCourse
-            ? getCourseLessonsForTrack(
-                linkedCourse,
-                target.mathTrack === 'prob' ? 'prob' : 'shared'
-              )
-            : [];
-          const linkedLesson =
-            trackLessons.find((l) => l.id === target.lessonId) || null;
-          const autoDurationMin = getLessonDurationMin(linkedCourse, linkedLesson);
+          if (linkedCourse && linkedCourse.deliveryType !== 'online') {
+            const trackLessons = getCourseLessonsForTrack(
+              linkedCourse,
+              target.mathTrack === 'prob' ? 'prob' : 'shared'
+            );
+            const linkedLesson =
+              trackLessons.find((l) => l.id === target.lessonId) || null;
+            const autoDurationMin = getLessonDurationMin(linkedCourse, linkedLesson);
 
-          if (autoDurationMin > 0) {
-            const newSessId = uid('sess');
-            nextCreatedStudySessionId = newSessId;
-            const autoSession = {
-              id: newSessId,
-              date: target.date || today,
-              subjectId: target.subjectId,
-              taskId: target.id,
-              title: target.title,
-              studyType: target.studyType || '수업',
-              durationSec: autoDurationMin * 60,
-              source: 'auto_class',
-              startedAt: '',
-              endedAt: getKstTimeNow(),
-              memo: '수업 완료 자동 반영',
-            };
-            nextStudySessions = [autoSession, ...nextStudySessions];
+            if (autoDurationMin > 0) {
+              const newSessId = uid('sess');
+              nextCreatedStudySessionId = newSessId;
+              const autoSession = {
+                id: newSessId,
+                date: target.date || today,
+                subjectId: target.subjectId,
+                taskId: target.id,
+                title: target.title,
+                studyType: target.studyType || '수업',
+                durationSec: autoDurationMin * 60,
+                source: 'auto_class',
+                startedAt: '',
+                endedAt: getKstTimeNow(),
+                memo: '현강 완료 자동 반영',
+              };
+              nextStudySessions = [autoSession, ...nextStudySessions];
+            }
           }
         } else if (target.createdStudySessionId) {
           const removeSessId = target.createdStudySessionId;

@@ -25,10 +25,11 @@ const EVENT_TYPE_OPTIONS = [
   { key: 'milestone', label: '주요 일정' },
 ];
 
-const COURSE_BLOCK_HEIGHT = 58;
+const COURSE_BLOCK_HEIGHT = 72;
 const COURSE_LANE_GAP = 4;
 const COURSE_LANE_STEP = COURSE_BLOCK_HEIGHT + COURSE_LANE_GAP;
 const COURSE_MIN_WIDTH_PX = 22;
+const SPECIAL_VERTICAL_MIN_WIDTH_PX = 28;
 const EXAM_STRIP_LANE_HEIGHT = 42;
 
 function parseYmdUtcMs(ymd) {
@@ -111,34 +112,68 @@ function getEventTypeBadge(type) {
   return '주요 일정';
 }
 
-// 강좌 블록 가로 레인 배정 (날짜 + 최소 폭 기준 시각적 겹침 방지)
-function assignHorizontalLanes(items) {
-  const sorted = [...items].sort(
-    (a, b) => a.startMs - b.startMs || a.endMs - b.endMs
-  );
-  const laneTrack = [];
-  const placed = sorted.map((item) => {
-    let laneIdx = laneTrack.findIndex(
-      (lane) =>
-        lane.endMs < item.startMs && lane.visualEndPct <= item.leftPct + 0.05
-    );
-    if (laneIdx === -1) {
-      laneIdx = laneTrack.length;
-      laneTrack.push({
-        endMs: item.endMs,
-        visualEndPct: item.visualEndPct,
+// 특정 강좌 축약 세로 표시 판별
+function getRoadmapCourseDisplay(course, fullLabel) {
+  const raw = `${fullLabel || ''} ${course?.title || ''} ${course?.seasonLabel || ''}`
+    .replace(/\s+/g, '');
+  if (raw.includes('수능국어는김동욱이다') || raw.includes('수국김')) {
+    return {
+      displayTitle: '수국김',
+      forceVerticalWithDays: true,
+    };
+  }
+  if (raw.includes('언어총론')) {
+    return {
+      displayTitle: '언어총론',
+      forceVerticalWithDays: true,
+    };
+  }
+  return {
+    displayTitle: fullLabel,
+    forceVerticalWithDays: false,
+  };
+}
+
+// 같은 강사는 항상 같은 가로줄(레인)에 배치, 수강 기간이 겹치면 그대로 겹쳐 표시
+function assignInstructorLanes(items, instructorOrderMap) {
+  const laneMap = new Map();
+  const orderedKeys = [];
+
+  for (const item of items) {
+    const key = item.instructorId || '__unassigned__';
+    if (!laneMap.has(key)) {
+      laneMap.set(key, {
+        order: instructorOrderMap.has(key) ? instructorOrderMap.get(key) : 9999,
+        minStartMs: item.startMs,
       });
+      orderedKeys.push(key);
     } else {
-      laneTrack[laneIdx] = {
-        endMs: item.endMs,
-        visualEndPct: item.visualEndPct,
-      };
+      const info = laneMap.get(key);
+      if (item.startMs < info.minStartMs) {
+        info.minStartMs = item.startMs;
+      }
     }
-    return { ...item, laneIdx };
+  }
+
+  orderedKeys.sort((a, b) => {
+    const ia = laneMap.get(a);
+    const ib = laneMap.get(b);
+    return ia.order - ib.order || ia.minStartMs - ib.minStartMs;
   });
+
+  const keyToLaneIdx = new Map(orderedKeys.map((k, idx) => [k, idx]));
+
+  // 겹칠 때 짧은 기간 블록이 긴 기간 블록 위에 보이도록 긴 기간부터 렌더링
+  const placed = [...items]
+    .sort((a, b) => b.durationDays - a.durationDays || a.startMs - b.startMs)
+    .map((item) => ({
+      ...item,
+      laneIdx: keyToLaneIdx.get(item.instructorId || '__unassigned__') ?? 0,
+    }));
+
   return {
     items: placed,
-    laneCount: Math.max(1, laneTrack.length),
+    laneCount: Math.max(1, orderedKeys.length),
   };
 }
 
@@ -196,7 +231,7 @@ export default function RoadmapView({
       });
   }, [state.roadmapEvents]);
 
-  // 수능 D-Day 정보
+  // 상단 요약용 수능 D-Day 정보 (삭제 시 기본값으로 표시)
   const csatEvent = useMemo(
     () =>
       sortedRoadmapEvents.find((e) => e.type === 'csat') || {
@@ -364,12 +399,14 @@ export default function RoadmapView({
     return assignExamChipLanes(mapped);
   }, [sortedRoadmapEvents, timelineBounds]);
 
-  // 과목별 강좌 타임라인 레인 계산
+  // 과목별 · 강사별 타임라인 레인 계산 (같은 강사 = 같은 선상, 겹치면 블록 중첩)
   const subjectRows = useMemo(() => {
     const instMap = new Map(
       (state.instructors || []).map((i) => [i.id, i.name])
     );
-    const minVisualWidthPct = ((COURSE_MIN_WIDTH_PX + 2) / 710) * 100;
+    const instructorOrderMap = new Map(
+      (state.instructors || []).map((i, idx) => [i.id, idx])
+    );
 
     return (state.subjects || [])
       .map((sub) => {
@@ -377,9 +414,11 @@ export default function RoadmapView({
           .filter((c) => c.subjectId === sub.id)
           .map((c) => {
             const instName = instMap.get(c.instructorId);
-            const label = instName
+            const fullLabel = instName
               ? `${instName} · ${getCourseDisplayLabel(c)}`
               : getCourseDisplayLabel(c);
+            const { displayTitle, forceVerticalWithDays } =
+              getRoadmapCourseDisplay(c, fullLabel);
             const startMs = parseYmdUtcMs(c.startDate);
             const endMs = parseYmdUtcMs(c.endDate);
             const clampedStart = Math.max(timelineBounds.startMs, startMs);
@@ -401,14 +440,13 @@ export default function RoadmapView({
                 timelineBounds.totalMs) *
               100;
             const widthPct = Math.max(0.4, Math.min(100 - leftPct, rawWidthPct));
-            const visualEndPct = Math.min(
-              100,
-              leftPct + Math.max(widthPct, minVisualWidthPct)
-            );
 
             return {
               id: c.id,
-              title: label,
+              instructorId: c.instructorId || '',
+              title: fullLabel,
+              displayTitle,
+              forceVerticalWithDays,
               subjectName: sub.name,
               startStr: c.startDate,
               endStr: c.endDate,
@@ -416,13 +454,12 @@ export default function RoadmapView({
               endMs,
               leftPct,
               widthPct,
-              visualEndPct,
               durationDays: diffDaysInclusive(c.startDate, c.endDate),
               color: sub.color || '#2563eb',
             };
           });
 
-        const layout = assignHorizontalLanes(subCourses);
+        const layout = assignInstructorLanes(subCourses, instructorOrderMap);
         return {
           subject: sub,
           ...layout,
@@ -458,11 +495,15 @@ export default function RoadmapView({
     setShowAddEventModal(false);
   };
 
-  // 세련된 파스텔 강좌 블록 렌더러 (iPad Safari 호환 + 위쪽 선 밀착)
+  // 강좌 블록 렌더러 (모든 블록 강좌명 글자 크기 10px 통일, 위쪽 선 밀착)
   const renderCourseBlock = (crs) => {
     const pastelStyle = hexToPastelStyle(crs.color);
     const shortDateText = formatShortRange(crs.startStr, crs.endStr);
-    const isNarrowVertical = crs.durationDays < 14;
+    const isSpecialVertical = crs.forceVerticalWithDays;
+    const isNarrowVertical = !isSpecialVertical && crs.durationDays < 14;
+    const minW = isSpecialVertical
+      ? SPECIAL_VERTICAL_MIN_WIDTH_PX
+      : COURSE_MIN_WIDTH_PX;
     const topPx = crs.laneIdx * COURSE_LANE_STEP;
 
     return (
@@ -482,32 +523,48 @@ export default function RoadmapView({
           })
         }
         style={{
-          left: `min(${crs.leftPct}%, calc(100% - ${COURSE_MIN_WIDTH_PX}px))`,
+          left: `min(${crs.leftPct}%, calc(100% - ${minW}px))`,
           width: `${crs.widthPct}%`,
-          minWidth: `${COURSE_MIN_WIDTH_PX}px`,
+          minWidth: `${minW}px`,
           top: `${topPx}px`,
           height: `${COURSE_BLOCK_HEIGHT}px`,
           ...pastelStyle,
         }}
         title={`${crs.title} (${formatFullRange(crs.startStr, crs.endStr)})`}
-        className="absolute block appearance-none m-0 p-0 box-border rounded-[4px] border text-black overflow-hidden transition-all hover:brightness-95 shadow-2xs"
+        className="absolute z-10 hover:z-30 block appearance-none m-0 p-0 box-border rounded-[4px] border text-black overflow-hidden transition-all hover:brightness-95 shadow-2xs"
       >
-        {isNarrowVertical ? (
+        {isSpecialVertical ? (
+          <span className="w-full h-full px-0.5 py-1 flex flex-col items-center justify-between overflow-hidden">
+            <span className="flex-1 flex flex-col items-center justify-center">
+              {[...crs.displayTitle].map((ch, idx) => (
+                <span
+                  key={idx}
+                  className="block text-[10px] font-bold text-black leading-[1.12]"
+                >
+                  {ch}
+                </span>
+              ))}
+            </span>
+            <span className="block text-[7px] font-mono font-semibold text-black/75 leading-none whitespace-nowrap">
+              ({crs.durationDays}일)
+            </span>
+          </span>
+        ) : isNarrowVertical ? (
           <span className="w-full h-full px-0.5 py-1 flex items-center justify-center overflow-hidden">
             <span
               style={{
                 writingMode: 'vertical-rl',
                 textOrientation: 'upright',
               }}
-              className="inline-block text-[9.5px] font-bold text-black leading-none tracking-tighter max-h-full overflow-hidden whitespace-nowrap"
+              className="inline-block text-[10px] font-bold text-black leading-none tracking-tighter max-h-full overflow-hidden whitespace-nowrap"
             >
-              {crs.title}
+              {crs.displayTitle}
             </span>
           </span>
         ) : (
           <span className="w-full h-full px-2 py-1.5 flex flex-col justify-center items-start text-left overflow-hidden">
             <span className="block w-full text-[10px] font-bold text-black leading-snug truncate">
-              {crs.title}
+              {crs.displayTitle}
             </span>
             <span className="block w-full text-[8.5px] font-mono font-medium text-black/75 leading-tight truncate mt-0.5">
               {shortDateText}
@@ -584,12 +641,12 @@ export default function RoadmapView({
               </div>
             </div>
 
-            {/* 과목별 강좌 커리큘럼 행 영역 (시험 수직 점선 오버레이 포함) */}
+            {/* 과목별 강좌 커리큘럼 행 영역 (시험 수직 점선 + 검정색 현재 표시선 오버레이 포함) */}
             <div className="relative">
-              {/* 각 시험 블록 가운데에서 표 전체를 가로질러 위로 올라가는 얇은 점선 */}
               <div className="grid grid-cols-[110px_minmax(0,1fr)] absolute inset-0 pointer-events-none z-20">
                 <div />
                 <div className="relative h-full">
+                  {/* 각 시험 블록 가운데에서 표 전체를 가로질러 위로 올라가는 얇은 점선 */}
                   {examMarkerLayout.items.map((ev) => (
                     <div
                       key={`vline_${ev.id}`}
@@ -600,6 +657,14 @@ export default function RoadmapView({
                       className="absolute top-0 bottom-0 w-0 border-l border-dotted opacity-70"
                     />
                   ))}
+
+                  {/* 오늘(현재) 표시선 — 검정색 */}
+                  {todayLineLeftPct !== null && (
+                    <div
+                      className="absolute top-0 bottom-0 w-[1.5px] bg-black"
+                      style={{ left: `${todayLineLeftPct}%` }}
+                    />
+                  )}
                 </div>
               </div>
 
@@ -648,15 +713,7 @@ export default function RoadmapView({
                           ))}
                         </div>
 
-                        {/* 오늘 표시선 */}
-                        {todayLineLeftPct !== null && (
-                          <div
-                            className="absolute top-0 bottom-0 w-px bg-rose-500/70 z-10 pointer-events-none"
-                            style={{ left: `${todayLineLeftPct}%` }}
-                          />
-                        )}
-
-                        {/* 강좌 블록들 (위쪽 선에 완전히 밀착) */}
+                        {/* 강좌 블록들 (강사별 동일 선상 배치 + 위쪽 선 밀착) */}
                         {items.map((crs) => renderCourseBlock(crs))}
                       </div>
                     </div>
@@ -723,7 +780,7 @@ export default function RoadmapView({
                               startStr: ev.startStr,
                               endStr: ev.endStr,
                               durationDays: ev.durationDays,
-                              canDelete: ev.type !== 'csat',
+                              canDelete: true,
                             })
                           }
                           style={pastel}
@@ -811,16 +868,14 @@ export default function RoadmapView({
                           {dday}
                         </span>
                       )}
-                      {ev.type !== 'csat' && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteRoadmapEvent(ev.id)}
-                          className="p-1.5 rounded-lg text-black/45 hover:text-rose-600 hover:bg-rose-50"
-                          title="일정 삭제"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        onClick={() => onDeleteRoadmapEvent(ev.id)}
+                        className="p-1.5 rounded-lg text-black/45 hover:text-rose-600 hover:bg-rose-50"
+                        title="일정 삭제"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   </div>
                 );

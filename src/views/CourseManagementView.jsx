@@ -1,14 +1,15 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Plus,
+  Minus,
   Trash2,
   CheckCircle2,
   Circle,
   BookOpen,
   ChevronRight,
-  UserPlus,
-  FolderPlus,
   Calendar,
+  Settings,
+  X,
 } from 'lucide-react';
 import {
   getKstToday,
@@ -26,8 +27,67 @@ import {
   isProbTrackTextbook,
 } from '../utils/progressEngine';
 
-const MATH_SUB_TABS = ['대수', '미적분Ⅰ', '확통'];
+const MATH_SUB_TABS = ['대수·미적분Ⅰ', '확통'];
 const ONLINE_DURATION_OPTIONS = Array.from({ length: 36 }, (_, i) => (i + 1) * 5); // 5분 ~ 3시간
+const OFFLINE_DURATION_OPTIONS = [30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360]; // 30분 ~ 6시간
+
+function formatClassDuration(totalMin) {
+  const safe = Math.max(0, Math.round(Number(totalMin) || 0));
+  if (safe === 0) return '';
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  if (h === 0) return `${m}분`;
+  if (m === 0) return `${h}시간`;
+  return `${h}시간 ${m}분`;
+}
+
+function parseYmdUtc(ymd) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || '').trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+function addDaysYmd(ymd, deltaDays) {
+  const base = parseYmdUtc(ymd);
+  if (!base) return '';
+  const next = new Date(base.getTime() + deltaDays * 86400000);
+  const y = next.getUTCFullYear();
+  const m = String(next.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(next.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatShortMd(ymd) {
+  const date = parseYmdUtc(ymd);
+  if (!date) return '';
+  return `${date.getUTCMonth() + 1}/${date.getUTCDate()}`;
+}
+
+function computeOfflineEndDate(startDate, lessonCount) {
+  const count = Math.max(1, Number(lessonCount) || 1);
+  return addDaysYmd(startDate, (count - 1) * 7);
+}
+
+function isProbTb(tb) {
+  const sub = String(tb?.mathSubSubject || '').trim();
+  return (
+    isProbTrackTextbook(tb) ||
+    sub === '확통' ||
+    sub === '확률과 통계' ||
+    sub === '확률과통계'
+  );
+}
 
 export default function CourseManagementView({
   state,
@@ -39,34 +99,25 @@ export default function CourseManagementView({
   setSelectedCourseId,
   selectedMathSubSubject,
   setSelectedMathSubSubject,
-  onAddInstructor,
-  onAddCourse,
   onUpdateCourse,
   onAddTextbook,
   onOpenTextbook,
 }) {
-  // 추가 폼 토글 상태
-  const [showAddInst, setShowAddInst] = useState(false);
-  const [newInstName, setNewInstName] = useState('');
-
-  const [showAddCourse, setShowAddCourse] = useState(false);
-  const [newCourseTitle, setNewCourseTitle] = useState('');
-  const [newCourseDelivery, setNewCourseDelivery] = useState('offline');
-  const [newCourseLessonsCount, setNewCourseLessonsCount] = useState('12');
-
+  // 교재 추가 폼 상태
   const [showAddTextbook, setShowAddTextbook] = useState(false);
   const [newTbTitle, setNewTbTitle] = useState('');
   const [newTbRole, setNewTbRole] = useState('main');
+  const [newTbMathSub, setNewTbMathSub] = useState('대수');
   const [newTbUnit, setNewTbUnit] = useState('쪽');
   const [newTbTotal, setNewTbTotal] = useState('200');
   const [newTbRounds, setNewTbRounds] = useState(() =>
     String(getDefaultReviewRounds(selectedSubjectId))
   );
 
-  const selectedSubject = useMemo(
-    () => state.subjects.find((s) => s.id === selectedSubjectId) || state.subjects[0] || null,
-    [state.subjects, selectedSubjectId]
-  );
+  // 강좌 설정 플로팅 창 상태
+  const [showSettings, setShowSettings] = useState(false);
+  const [lessonCountDraft, setLessonCountDraft] = useState('0');
+  const settingsRef = useRef(null);
 
   const subjectInstructors = useMemo(
     () => state.instructors.filter((i) => i.subjectId === selectedSubjectId),
@@ -121,10 +172,18 @@ export default function CourseManagementView({
   const showMathSubTabs =
     selectedSubjectId === 'sub_math' && !selectedInstructor?.hideMathSubTabs;
 
+  const activeMathTab = useMemo(() => {
+    const sub = String(selectedMathSubSubject || '').trim();
+    if (sub === '확통' || sub === '확률과 통계' || sub === '확률과통계') {
+      return '확통';
+    }
+    return '대수·미적분Ⅰ';
+  }, [selectedMathSubSubject]);
+
   const activeTrack =
     selectedCourse?.hasSeparateProbTrack &&
     showMathSubTabs &&
-    selectedMathSubSubject === '확통'
+    activeMathTab === '확통'
       ? 'prob'
       : 'shared';
 
@@ -133,17 +192,45 @@ export default function CourseManagementView({
     return getCourseLessonsForTrack(selectedCourse, activeTrack);
   }, [selectedCourse, activeTrack]);
 
-  // 현재 강좌(+수학 세부과목)에 연결된 교재 목록
+  // 강좌/트랙 전환 시 플로팅 창 닫기 및 차시 수 동기화
+  useEffect(() => {
+    setShowSettings(false);
+  }, [selectedSubjectId, selectedInstructorId, selectedCourseId, activeTrack]);
+
+  useEffect(() => {
+    setLessonCountDraft(String(activeLessons.length));
+  }, [activeLessons.length, showSettings]);
+
+  // 플로팅 창 바깥 클릭 / ESC 닫기
+  useEffect(() => {
+    if (!showSettings) return undefined;
+    const handleClickOutside = (e) => {
+      if (settingsRef.current && !settingsRef.current.contains(e.target)) {
+        setShowSettings(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setShowSettings(false);
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showSettings]);
+
+  // '대수·미적분Ⅰ' 선택 시 대수·미적분Ⅰ 교재 함께 표시
   const linkedTextbooks = useMemo(() => {
     if (!selectedCourse) return [];
     return state.textbooks.filter((tb) => {
       if (tb.courseId !== selectedCourse.id) return false;
       if (showMathSubTabs) {
-        return tb.mathSubSubject === selectedMathSubSubject;
+        return activeMathTab === '확통' ? isProbTb(tb) : !isProbTb(tb);
       }
       return true;
     });
-  }, [state.textbooks, selectedCourse, showMathSubTabs, selectedMathSubSubject]);
+  }, [state.textbooks, selectedCourse, showMathSubTabs, activeMathTab]);
 
   const activeMainTextbook = useMemo(() => {
     const mains = linkedTextbooks.filter((tb) => tb.role !== 'sub');
@@ -152,8 +239,8 @@ export default function CourseManagementView({
     return (
       state.textbooks.find((tb) => {
         if (tb.courseId !== selectedCourse.id || tb.role === 'sub') return false;
-        if (activeTrack === 'prob') return isProbTrackTextbook(tb);
-        return !isProbTrackTextbook(tb);
+        if (activeTrack === 'prob') return isProbTb(tb);
+        return !isProbTb(tb);
       }) || null
     );
   }, [linkedTextbooks, state.textbooks, selectedCourse, activeTrack]);
@@ -162,23 +249,78 @@ export default function CourseManagementView({
   const courseProgressPct = Math.round(
     safePct(completedLessonsCount, activeLessons.length)
   );
-  const unitLabel = selectedCourse?.deliveryType === 'online' ? '강' : '차시';
+  const isOfflineCourse = selectedCourse?.deliveryType !== 'online';
+  const unitLabel = isOfflineCourse ? '차시' : '강';
 
-  // 현강 1차시 기본 수업 시간 (분 → 시/분 분리)
+  // 현강 수업 시간 (분)
   const courseLessonDurMin = Math.max(0, Number(selectedCourse?.lessonDurationMin) || 0);
-  const courseLessonDurH = Math.floor(courseLessonDurMin / 60);
-  const courseLessonDurM = courseLessonDurMin % 60;
+
+  // 현강 자동 계산 종료일
+  const computedOfflineEndDate = useMemo(() => {
+    if (!selectedCourse || !isOfflineCourse || !selectedCourse.startDate) return '';
+    return computeOfflineEndDate(selectedCourse.startDate, activeLessons.length);
+  }, [selectedCourse, isOfflineCourse, selectedCourse?.startDate, activeLessons.length]);
 
   // --- 차시 업데이트 헬퍼 ---
-  const commitLessons = (nextLessons) => {
+  const commitLessons = (nextLessons, extraCoursePatch = {}) => {
     if (!selectedCourse) return;
+    const patch = { ...extraCoursePatch };
+    if (isOfflineCourse && selectedCourse.startDate) {
+      patch.endDate = computeOfflineEndDate(selectedCourse.startDate, nextLessons.length);
+      patch.isPeriodConfirmed = true;
+    }
     if (selectedCourse.hasSeparateProbTrack && activeTrack === 'prob') {
-      onUpdateCourse(selectedCourse.id, { probLessons: nextLessons });
+      onUpdateCourse(selectedCourse.id, { ...patch, probLessons: nextLessons });
     } else {
       onUpdateCourse(selectedCourse.id, {
+        ...patch,
         lessons: nextLessons,
         weeks: nextLessons.length,
       });
+    }
+  };
+
+  const handleOfflineStartDateChange = (nextStartDate) => {
+    if (!selectedCourse) return;
+    if (!nextStartDate) {
+      onUpdateCourse(selectedCourse.id, {
+        startDate: '',
+        isPeriodConfirmed: false,
+      });
+      return;
+    }
+    const nextEndDate = computeOfflineEndDate(nextStartDate, activeLessons.length);
+    onUpdateCourse(selectedCourse.id, {
+      startDate: nextStartDate,
+      endDate: nextEndDate,
+      isPeriodConfirmed: true,
+    });
+  };
+
+  const handleApplyLessonCount = (rawValue) => {
+    if (!selectedCourse) return;
+    const target = Math.max(1, Math.min(200, parseInt(rawValue, 10) || 1));
+    setLessonCountDraft(String(target));
+    if (target === activeLessons.length) return;
+
+    if (target > activeLessons.length) {
+      const addCount = target - activeLessons.length;
+      const added = Array.from({ length: addCount }, (_, idx) => ({
+        id: uid(`${selectedCourse.id}_${activeTrack}_les`),
+        number: activeLessons.length + idx + 1,
+        title: '',
+        completed: false,
+        completedAt: '',
+        textbookRange: '',
+        rangesByTextbook: {},
+        durationMin: 0,
+      }));
+      commitLessons([...activeLessons, ...added]);
+    } else {
+      const trimmed = activeLessons
+        .slice(0, target)
+        .map((les, idx) => ({ ...les, number: idx + 1 }));
+      commitLessons(trimmed);
     }
   };
 
@@ -229,22 +371,6 @@ export default function CourseManagementView({
     commitLessons(next);
   };
 
-  const handleAddLesson = () => {
-    if (!selectedCourse) return;
-    const nextNumber = activeLessons.length + 1;
-    const newLesson = {
-      id: uid(`${selectedCourse.id}_${activeTrack}_les`),
-      number: nextNumber,
-      title: '',
-      completed: false,
-      completedAt: '',
-      textbookRange: '',
-      rangesByTextbook: {},
-      durationMin: 0,
-    };
-    commitLessons([...activeLessons, newLesson]);
-  };
-
   const handleDeleteLesson = (lessonId) => {
     const filtered = activeLessons
       .filter((les) => les.id !== lessonId)
@@ -252,45 +378,27 @@ export default function CourseManagementView({
     commitLessons(filtered);
   };
 
-  // --- 강사 / 강좌 / 교재 등록 핸들러 ---
-  const handleSubmitInstructor = (e) => {
-    e.preventDefault();
-    if (!newInstName.trim()) return;
-    onAddInstructor(selectedSubjectId, newInstName.trim());
-    setNewInstName('');
-    setShowAddInst(false);
-  };
-
-  const handleSubmitCourse = (e) => {
-    e.preventDefault();
-    if (!selectedInstructorId || !newCourseTitle.trim()) return;
-    const count = Math.max(1, Math.min(200, parseInt(newCourseLessonsCount, 10) || 10));
-    onAddCourse({
-      subjectId: selectedSubjectId,
-      instructorId: selectedInstructorId,
-      title: newCourseTitle.trim(),
-      seasonLabel: newCourseTitle.trim(),
-      periodLabel: `${count}${newCourseDelivery === 'online' ? '강' : '차시'}`,
-      deliveryType: newCourseDelivery,
-      totalLessons: count,
-    });
-    setNewCourseTitle('');
-    setShowAddCourse(false);
-  };
-
+  // --- 교재 등록 핸들러 ---
   const handleSubmitTextbook = (e) => {
     e.preventDefault();
     if (!selectedCourse || !newTbTitle.trim()) return;
     onAddTextbook({
       subjectId: selectedSubjectId,
       courseId: selectedCourse.id,
-      mathSubSubject: showMathSubTabs ? selectedMathSubSubject : '',
+      mathSubSubject: showMathSubTabs
+        ? activeMathTab === '확통'
+          ? '확통'
+          : newTbMathSub
+        : '',
       role: newTbRole,
       title: newTbTitle.trim(),
       unitType: newTbUnit.trim() || '쪽',
       totalAmount: Math.max(1, parseInt(newTbTotal, 10) || 200),
-      targetDate: selectedCourse.endDate || '',
-      reviewRounds: Math.max(1, parseInt(newTbRounds, 10) || getDefaultReviewRounds(selectedSubjectId)),
+      targetDate: (isOfflineCourse ? computedOfflineEndDate : selectedCourse.endDate) || '',
+      reviewRounds: Math.max(
+        1,
+        parseInt(newTbRounds, 10) || getDefaultReviewRounds(selectedSubjectId)
+      ),
     });
     setNewTbTitle('');
     setShowAddTextbook(false);
@@ -323,87 +431,32 @@ export default function CourseManagementView({
         })}
       </div>
 
-      {/* 2. 강사 선택 + 추가 */}
+      {/* 2. 강사 선택 + 강좌(시즌) 선택 + 수학 세부 과목 탭 */}
       <div className="rounded-2xl border border-slate-300 bg-white p-3.5 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[11px] font-bold text-black/60 mr-1">강사</span>
-            {subjectInstructors.map((inst) => {
-              const active = inst.id === selectedInstructorId;
-              return (
-                <button
-                  key={inst.id}
-                  type="button"
-                  onClick={() => setSelectedInstructorId(inst.id)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
-                    active
-                      ? 'border-black bg-slate-900 text-white'
-                      : 'border-slate-300 bg-slate-50 text-black hover:bg-slate-100'
-                  }`}
-                >
-                  {inst.name}
-                </button>
-              );
-            })}
-            <button
-              type="button"
-              onClick={() => setShowAddInst((v) => !v)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-dashed border-slate-400 text-xs font-semibold text-black/75 hover:bg-slate-50"
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>강사 추가</span>
-            </button>
-          </div>
-
-          {showMathSubTabs && (
-            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs">
-              {MATH_SUB_TABS.map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setSelectedMathSubSubject(tab)}
-                  className={`px-3 py-1 rounded-lg font-bold transition-colors ${
-                    selectedMathSubSubject === tab
-                      ? 'bg-white text-black shadow-2xs'
-                      : 'text-black/60 hover:text-black'
-                  }`}
-                >
-                  {tab}
-                </button>
-              ))}
-            </div>
-          )}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-bold text-black/60 mr-1">강사</span>
+          {subjectInstructors.map((inst) => {
+            const active = inst.id === selectedInstructorId;
+            return (
+              <button
+                key={inst.id}
+                type="button"
+                onClick={() => setSelectedInstructorId(inst.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                  active
+                    ? 'border-black bg-slate-900 text-white'
+                    : 'border-slate-300 bg-slate-50 text-black hover:bg-slate-100'
+                }`}
+              >
+                {inst.name}
+              </button>
+            );
+          })}
         </div>
 
-        {showAddInst && (
-          <form onSubmit={handleSubmitInstructor} className="flex flex-wrap gap-2 pt-1 border-t border-slate-200">
-            <input
-              type="text"
-              placeholder={`${selectedSubject?.name || ''} 새 강사명`}
-              value={newInstName}
-              onChange={(e) => setNewInstName(e.target.value)}
-              className="flex-1 min-w-[160px] h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
-              autoFocus
-            />
-            <button
-              type="submit"
-              className="h-9 px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold"
-            >
-              등록
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowAddInst(false)}
-              className="h-9 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-black"
-            >
-              취소
-            </button>
-          </form>
-        )}
-
-        {/* 3. 강좌(시즌) 탭 */}
+        {/* 3. 강좌(시즌) 탭 + 수학 세부 과목 탭 */}
         {selectedInstructor && (
-          <div className="pt-2 border-t border-slate-200 space-y-2.5">
+          <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-[11px] font-bold text-black/60 mr-1">강좌</span>
               {instructorCourses.map((crs) => {
@@ -423,145 +476,101 @@ export default function CourseManagementView({
                   </button>
                 );
               })}
-
-              <button
-                type="button"
-                onClick={() => setShowAddCourse((v) => !v)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-dashed border-slate-400 text-xs font-semibold text-black/75 hover:bg-slate-50"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                <span>강좌 추가</span>
-              </button>
             </div>
 
-            {showAddCourse && (
-              <form
-                onSubmit={handleSubmitCourse}
-                className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100"
-              >
-                <input
-                  type="text"
-                  placeholder="강좌명 (예: 시즌5, 파이널)"
-                  value={newCourseTitle}
-                  onChange={(e) => setNewCourseTitle(e.target.value)}
-                  className="flex-1 min-w-[160px] h-9 px-3 rounded-xl border border-slate-300 text-xs text-black"
-                  autoFocus
-                />
-                <select
-                  value={newCourseDelivery}
-                  onChange={(e) => setNewCourseDelivery(e.target.value)}
-                  className="h-9 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-black"
-                >
-                  <option value="offline">현강</option>
-                  <option value="online">인강</option>
-                </select>
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min="1"
-                    max="200"
-                    value={newCourseLessonsCount}
-                    onChange={(e) => setNewCourseLessonsCount(e.target.value)}
-                    className="w-16 h-9 px-2 rounded-xl border border-slate-300 text-xs font-mono text-black"
-                  />
-                  <span className="text-xs text-black/70">
-                    {newCourseDelivery === 'online' ? '강' : '차시'}
-                  </span>
-                </div>
-                <button
-                  type="submit"
-                  className="h-9 px-3.5 rounded-xl bg-slate-900 text-white text-xs font-semibold"
-                >
-                  추가
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowAddCourse(false)}
-                  className="h-9 px-3 rounded-xl border border-slate-300 text-xs font-semibold text-black"
-                >
-                  취소
-                </button>
-              </form>
+            {showMathSubTabs && (
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs">
+                {MATH_SUB_TABS.map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    onClick={() =>
+                      setSelectedMathSubSubject(tab === '확통' ? '확통' : '대수')
+                    }
+                    className={`px-3 py-1 rounded-lg font-bold transition-colors ${
+                      activeMathTab === tab
+                        ? 'bg-white text-black shadow-2xs'
+                        : 'text-black/60 hover:text-black'
+                    }`}
+                  >
+                    {tab}
+                  </button>
+                ))}
+              </div>
             )}
           </div>
         )}
       </div>
 
-      {/* 4. 선택된 강좌 상세 */}
+      {/* 4. 선택된 강좌 상세 + 연결 교재 + 차시별 진도표 통합 카드 */}
       {!selectedCourse ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-xs text-black/60">
-          선택된 강좌가 없습니다. 위에서 강사와 강좌를 추가해 주세요.
+          선택된 강좌가 없습니다.
         </div>
       ) : (
-        <>
-          {/* 강좌 요약 & 연결 교재 카드 */}
-          <div className="rounded-2xl border border-slate-300 bg-white p-4 space-y-4">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
+        <div className="rounded-2xl border border-slate-300 bg-white">
+          {/* 상단: 강좌 요약 & 연결 교재 */}
+          <div className="p-4 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-black text-black">
-                    {selectedInstructor?.name} · {getCourseLessonHeaderTitle(selectedCourse)}
+                    {getCourseLessonHeaderTitle(selectedCourse)}
                   </h2>
-                  {showMathSubTabs && (
-                    <span className="px-2 py-0.5 rounded-lg bg-slate-900 text-white text-[11px] font-bold">
-                      {selectedMathSubSubject}
-                    </span>
-                  )}
                   <button
                     type="button"
-                    onClick={() =>
-                      onUpdateCourse(selectedCourse.id, {
-                        deliveryType:
-                          selectedCourse.deliveryType === 'online' ? 'offline' : 'online',
-                      })
-                    }
+                    onClick={() => {
+                      const nextDelivery = isOfflineCourse ? 'online' : 'offline';
+                      const patch = { deliveryType: nextDelivery };
+                      if (nextDelivery === 'offline' && selectedCourse.startDate) {
+                        patch.endDate = computeOfflineEndDate(
+                          selectedCourse.startDate,
+                          activeLessons.length
+                        );
+                        patch.isPeriodConfirmed = true;
+                      }
+                      onUpdateCourse(selectedCourse.id, patch);
+                    }}
                     className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${
-                      selectedCourse.deliveryType === 'online'
+                      !isOfflineCourse
                         ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
                         : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                     }`}
                     title="클릭하여 현강/인강 전환"
                   >
-                    {selectedCourse.deliveryType === 'online' ? '인강' : '현강'}
+                    {!isOfflineCourse ? '인강' : '현강'}
                   </button>
 
-                  {/* 현강 1차시 수업 시간 입력 */}
-                  {selectedCourse.deliveryType !== 'online' && (
-                    <div
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-300 bg-slate-50 text-[11px] text-black"
-                      title="한 차시당 수업 시간"
-                    >
-                      <span className="text-black/60 font-semibold">1차시</span>
-                      <input
-                        type="number"
-                        min="0"
-                        max="12"
-                        placeholder="0"
-                        value={courseLessonDurH || ''}
-                        onChange={(e) => {
-                          const h = Math.max(0, Math.min(12, parseInt(e.target.value, 10) || 0));
-                          onUpdateCourse(selectedCourse.id, {
-                            lessonDurationMin: h * 60 + courseLessonDurM,
-                          });
-                        }}
-                        className="w-8 h-5 px-1 rounded border border-slate-300 bg-white font-mono text-[11px] font-bold text-center text-black focus:border-black focus:outline-none"
-                      />
-                      <span className="font-semibold">시간</span>
-                      <input
-                        type="number"
-                        min="0"
-                        max="59"
-                        placeholder="0"
-                        value={courseLessonDurM || ''}
-                        onChange={(e) => {
-                          const m = Math.max(0, Math.min(59, parseInt(e.target.value, 10) || 0));
-                          onUpdateCourse(selectedCourse.id, {
-                            lessonDurationMin: courseLessonDurH * 60 + m,
-                          });
-                        }}
-                        className="w-9 h-5 px-1 rounded border border-slate-300 bg-white font-mono text-[11px] font-bold text-center text-black focus:border-black focus:outline-none"
-                      />
-                      <span className="font-semibold">분</span>
+                  {/* 현강 수업 시간 (윤곽선 없음 · 1회 선택 후 변경 불가) */}
+                  {isOfflineCourse && (
+                    <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-black/70">
+                      <span>수업 시간:</span>
+                      {courseLessonDurMin > 0 ? (
+                        <span className="font-bold text-black">
+                          {formatClassDuration(courseLessonDurMin)}
+                        </span>
+                      ) : (
+                        <select
+                          value={0}
+                          onChange={(e) => {
+                            const nextMin = Number(e.target.value) || 0;
+                            if (nextMin > 0) {
+                              onUpdateCourse(selectedCourse.id, {
+                                lessonDurationMin: nextMin,
+                              });
+                            }
+                          }}
+                          aria-label="수업 시간 선택"
+                          className="bg-transparent border-0 outline-none ring-0 shadow-none focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none p-0 text-[11px] font-semibold text-black/55 cursor-pointer"
+                        >
+                          <option value={0}>선택</option>
+                          {OFFLINE_DURATION_OPTIONS.map((m) => (
+                            <option key={m} value={m} className="text-black">
+                              {formatClassDuration(m)}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </div>
                   )}
                 </div>
@@ -571,42 +580,159 @@ export default function CourseManagementView({
                     진도 {completedLessonsCount}/{activeLessons.length}
                     {unitLabel} ({courseProgressPct}%)
                   </span>
-                  {selectedCourse.hasSeparateProbTrack && showMathSubTabs && (
-                    <span className="text-[11px] text-black/60">
-                      {activeTrack === 'prob'
-                        ? '확통 전용 진도표'
-                        : '대수·미적분Ⅰ 공유 진도표 (본교재 범위는 과목별 개별 저장)'}
-                    </span>
-                  )}
                 </div>
               </div>
 
-              {/* 수강 기간 설정 */}
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                <Calendar className="w-3.5 h-3.5 text-black/60" />
-                <input
-                  type="date"
-                  value={selectedCourse.startDate || ''}
-                  onChange={(e) =>
-                    onUpdateCourse(selectedCourse.id, {
-                      startDate: e.target.value,
-                      isPeriodConfirmed: Boolean(e.target.value && selectedCourse.endDate),
-                    })
-                  }
-                  className="h-8 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black"
-                />
-                <span className="text-black/50">~</span>
-                <input
-                  type="date"
-                  value={selectedCourse.endDate || ''}
-                  onChange={(e) =>
-                    onUpdateCourse(selectedCourse.id, {
-                      endDate: e.target.value,
-                      isPeriodConfirmed: Boolean(selectedCourse.startDate && e.target.value),
-                    })
-                  }
-                  className="h-8 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black"
-                />
+              {/* 우측 상단 작은 톱니바퀴 버튼 & 설정 플로팅 창 */}
+              <div className="relative shrink-0" ref={settingsRef}>
+                <button
+                  type="button"
+                  onClick={() => setShowSettings((v) => !v)}
+                  aria-label="강좌 설정"
+                  title="기간 및 차시 설정"
+                  className={`p-1.5 rounded-lg transition-colors ${
+                    showSettings
+                      ? 'bg-slate-200 text-black'
+                      : 'text-black/45 hover:text-black hover:bg-slate-100'
+                  }`}
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+
+                {showSettings && (
+                  <div className="absolute right-0 top-full mt-1.5 z-30 w-64 rounded-xl border border-slate-300 bg-white p-3 shadow-lg space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-black">강좌 설정</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowSettings(false)}
+                        aria-label="닫기"
+                        className="p-0.5 rounded text-black/45 hover:text-black"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    {/* 수강 기간 설정 */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1 text-[11px] font-bold text-black/70">
+                        <Calendar className="w-3 h-3" />
+                        <span>{isOfflineCourse ? '시작일 (주 1회 자동 계산)' : '수강 기간'}</span>
+                      </div>
+                      {isOfflineCourse ? (
+                        <div className="space-y-1.5">
+                          <input
+                            type="date"
+                            value={selectedCourse.startDate || ''}
+                            onChange={(e) => handleOfflineStartDateChange(e.target.value)}
+                            className="w-full h-7 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black"
+                          />
+                          <div className="flex items-center justify-between text-[10.5px] text-black/60">
+                            <span>종료 예정</span>
+                            <span className="font-mono font-semibold text-black/80">
+                              {computedOfflineEndDate || '-'}
+                            </span>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="w-8 text-[11px] text-black/55 shrink-0">시작</span>
+                            <input
+                              type="date"
+                              value={selectedCourse.startDate || ''}
+                              onChange={(e) =>
+                                onUpdateCourse(selectedCourse.id, {
+                                  startDate: e.target.value,
+                                  isPeriodConfirmed: Boolean(
+                                    e.target.value && selectedCourse.endDate
+                                  ),
+                                })
+                              }
+                              className="flex-1 h-7 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black"
+                            />
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="w-8 text-[11px] text-black/55 shrink-0">종료</span>
+                            <input
+                              type="date"
+                              value={selectedCourse.endDate || ''}
+                              onChange={(e) =>
+                                onUpdateCourse(selectedCourse.id, {
+                                  endDate: e.target.value,
+                                  isPeriodConfirmed: Boolean(
+                                    selectedCourse.startDate && e.target.value
+                                  ),
+                                })
+                              }
+                              className="flex-1 h-7 px-2 rounded-lg border border-slate-300 font-mono text-[11px] text-black"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 총 차시/강 수 설정 */}
+                    <div className="pt-2 border-t border-slate-200 space-y-1.5">
+                      <div className="text-[11px] font-bold text-black/70">
+                        총 {unitLabel} 수
+                      </div>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          handleApplyLessonCount(lessonCountDraft);
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextVal = Math.max(
+                              1,
+                              (parseInt(lessonCountDraft, 10) || activeLessons.length) - 1
+                            );
+                            handleApplyLessonCount(nextVal);
+                          }}
+                          className="w-7 h-7 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 flex items-center justify-center text-black shrink-0"
+                          aria-label={`${unitLabel} 감소`}
+                        >
+                          <Minus className="w-3 h-3" />
+                        </button>
+                        <input
+                          type="number"
+                          min="1"
+                          max="200"
+                          value={lessonCountDraft}
+                          onChange={(e) => setLessonCountDraft(e.target.value)}
+                          className="w-14 h-7 px-2 rounded-lg border border-slate-300 font-mono text-xs font-bold text-center text-black"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextVal = Math.min(
+                              200,
+                              (parseInt(lessonCountDraft, 10) || activeLessons.length) + 1
+                            );
+                            handleApplyLessonCount(nextVal);
+                          }}
+                          className="w-7 h-7 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 flex items-center justify-center text-black shrink-0"
+                          aria-label={`${unitLabel} 증가`}
+                        >
+                          <Plus className="w-3 h-3" />
+                        </button>
+                        <span className="text-[11px] font-semibold text-black/65">
+                          {unitLabel}
+                        </span>
+                        <button
+                          type="submit"
+                          className="ml-auto h-7 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-semibold shrink-0"
+                        >
+                          적용
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -639,6 +765,16 @@ export default function CourseManagementView({
                   onSubmit={handleSubmitTextbook}
                   className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center gap-2 text-xs"
                 >
+                  {showMathSubTabs && activeMathTab !== '확통' && (
+                    <select
+                      value={newTbMathSub}
+                      onChange={(e) => setNewTbMathSub(e.target.value)}
+                      className="h-8 px-2 rounded-lg border border-slate-300 bg-white font-semibold text-black"
+                    >
+                      <option value="대수">대수</option>
+                      <option value="미적분Ⅰ">미적분Ⅰ</option>
+                    </select>
+                  )}
                   <select
                     value={newTbRole}
                     onChange={(e) => setNewTbRole(e.target.value)}
@@ -751,35 +887,23 @@ export default function CourseManagementView({
             </div>
           </div>
 
-          {/* 5. 차시별 진도표 */}
-          <div className="rounded-2xl border border-slate-300 bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
-              <div className="text-xs font-black text-black">
-                {getCourseLessonHeaderTitle(selectedCourse)} 차시별 진도표 (
-                {activeLessons.length}
-                {unitLabel})
-              </div>
-              <button
-                type="button"
-                onClick={handleAddLesson}
-                className="h-8 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{unitLabel} 추가</span>
-              </button>
-            </div>
-
+          {/* 하단: 차시별 진도표 (헤더 없이 바로 연결) */}
+          <div className="border-t border-slate-200 rounded-b-2xl overflow-hidden">
             {activeLessons.length === 0 ? (
               <div className="p-8 text-center text-xs text-black/60">
-                등록된 {unitLabel}가 없습니다. 우측 상단 버튼으로 추가해 주세요.
+                등록된 {unitLabel}가 없습니다. 우측 상단 톱니바퀴에서 {unitLabel} 수를 설정해 주세요.
               </div>
             ) : (
               <div className="divide-y divide-slate-200">
-                {activeLessons.map((les) => {
+                {activeLessons.map((les, idx) => {
                   const rangeValue = activeMainTextbook
                     ? getLessonRangeForTextbook(les, activeMainTextbook)
                     : les.textbookRange || '';
                   const lessonDurMin = Math.max(0, Number(les.durationMin) || 0);
+                  const scheduledDate =
+                    isOfflineCourse && selectedCourse.startDate
+                      ? formatShortMd(addDaysYmd(selectedCourse.startDate, idx * 7))
+                      : '';
 
                   return (
                     <div
@@ -788,7 +912,7 @@ export default function CourseManagementView({
                         les.completed ? 'bg-slate-50/80' : 'bg-white'
                       }`}
                     >
-                      {/* 완료 체크 + 차시 번호 */}
+                      {/* 완료 체크 + 차시 번호 + 초소형 예정 날짜 */}
                       <button
                         type="button"
                         onClick={() => handleToggleLesson(les.id)}
@@ -802,14 +926,21 @@ export default function CourseManagementView({
                         )}
                       </button>
 
-                      <span
-                        className={`w-9 sm:w-11 text-xs font-mono font-bold shrink-0 ${
-                          les.completed ? 'line-through text-black/45' : 'text-black'
-                        }`}
-                      >
-                        {les.number}
-                        {unitLabel}
-                      </span>
+                      <div className="w-16 sm:w-20 inline-flex items-baseline gap-1 shrink-0">
+                        <span
+                          className={`text-xs font-mono font-bold leading-none ${
+                            les.completed ? 'line-through text-black/45' : 'text-black'
+                          }`}
+                        >
+                          {les.number}
+                          {unitLabel}
+                        </span>
+                        {scheduledDate && (
+                          <span className="text-[8px] sm:text-[8.5px] font-mono leading-none text-black/40 tracking-tight">
+                            ({scheduledDate})
+                          </span>
+                        )}
+                      </div>
 
                       {/* 강의명 (선택) — 시간 칸 왼쪽까지만 차지하며 한 줄 유지 */}
                       <input
@@ -824,9 +955,9 @@ export default function CourseManagementView({
                         }`}
                       />
 
-                      {/* 우측 밀착 영역: (인강 시간 선택) + 교재 범위 + 삭제 */}
+                      {/* 우측 밀착 영역: (인강 시간 선택) + 교재 범위(윤곽선 없음) + 삭제 */}
                       <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
-                        {selectedCourse.deliveryType === 'online' && (
+                        {!isOfflineCourse && (
                           <select
                             value={lessonDurMin}
                             onChange={(e) =>
@@ -853,7 +984,7 @@ export default function CourseManagementView({
                           placeholder="교재 범위"
                           value={rangeValue}
                           onChange={(e) => handleLessonRangeChange(les.id, e.target.value)}
-                          className="w-16 sm:w-20 h-8 px-1.5 sm:px-2 rounded-lg border border-slate-300 bg-white font-mono text-xs text-black placeholder:text-black/35 focus:border-black focus:outline-none shrink-0"
+                          className="w-16 sm:w-20 h-8 px-1.5 sm:px-2 border-0 outline-none ring-0 shadow-none bg-transparent font-mono text-xs text-black placeholder:text-black/35 focus:border-0 focus:outline-none focus:ring-0 focus-visible:outline-none shrink-0"
                         />
 
                         <button
@@ -871,7 +1002,7 @@ export default function CourseManagementView({
               </div>
             )}
           </div>
-        </>
+        </div>
       )}
     </div>
   );

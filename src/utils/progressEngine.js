@@ -1,9 +1,15 @@
 import {
   FIXED_EVENT_COLORS,
+  DEFAULT_ROUTINE_SETTINGS,
+  CONDITION_MODES,
+  LONG_TERM_DENSITY_PRESETS,
+  ROUTINE_PRESET_TEMPLATES,
   getDefaultReviewRounds,
   getDefaultPrepRounds,
+  getKstToday,
   safePct,
   addDaysKst,
+  diffDays,
   getDayOfWeekMon0,
   getWeekStartMonday,
   TIMETABLE_START_MIN,
@@ -39,8 +45,20 @@ export function isKoreanMainTextbook(tb) {
   return Boolean(tb && tb.subjectId === 'sub_kor' && tb.role !== 'sub');
 }
 
+export function supportsPrepRoundsTextbook(tb) {
+  if (!tb || tb.role === 'sub') return false;
+  if (
+    tb.subjectId === 'sub_kor' ||
+    tb.subjectId === 'sub_sci' ||
+    tb.subjectId === 'sub_soc'
+  ) {
+    return true;
+  }
+  return Number(tb.prepRounds) > 0;
+}
+
 export function getPrepRoundsForTextbook(tb) {
-  if (!isKoreanMainTextbook(tb)) return 0;
+  if (!tb || tb.role === 'sub') return 0;
   if (tb.prepRounds !== undefined && tb.prepRounds !== null && tb.prepRounds !== '') {
     const n = Math.floor(Number(tb.prepRounds));
     return Number.isFinite(n)
@@ -48,6 +66,18 @@ export function getPrepRoundsForTextbook(tb) {
       : getDefaultPrepRounds(tb.subjectId);
   }
   return getDefaultPrepRounds(tb.subjectId);
+}
+
+export function getReviewRoundsForTextbook(tb) {
+  if (!tb) return 0;
+  if (tb.role === 'sub') return 1;
+  if (tb.reviewRounds !== undefined && tb.reviewRounds !== null && tb.reviewRounds !== '') {
+    const n = Math.floor(Number(tb.reviewRounds));
+    return Number.isFinite(n)
+      ? Math.max(0, Math.min(15, n))
+      : getDefaultReviewRounds(tb.subjectId);
+  }
+  return getDefaultReviewRounds(tb.subjectId);
 }
 
 export function getLessonDurationMin(course, lesson = null) {
@@ -91,7 +121,11 @@ export function getCourseLessonHeaderTitle(course) {
 
 export function getLessonRangeForTextbook(lesson, textbook) {
   if (!lesson) return '';
-  if (textbook && lesson.rangesByTextbook && lesson.rangesByTextbook[textbook.id] !== undefined) {
+  if (
+    textbook &&
+    lesson.rangesByTextbook &&
+    lesson.rangesByTextbook[textbook.id] !== undefined
+  ) {
     return lesson.rangesByTextbook[textbook.id];
   }
   if (textbook && textbook.subjectId === 'sub_math') {
@@ -140,10 +174,8 @@ export function normalizeLessonPrepsMap(rawMap = {}, prepRounds = 0, lessons = [
 }
 
 export function getNormalizedLessonReviews(textbook, lessonId) {
-  const rounds = Math.max(
-    1,
-    Math.floor(Number(textbook?.reviewRounds) || getDefaultReviewRounds(textbook?.subjectId))
-  );
+  const rounds = getReviewRoundsForTextbook(textbook);
+  if (rounds <= 0) return [];
   const raw = textbook?.lessonReviews?.[lessonId];
   return Array.from({ length: rounds }, (_, idx) => {
     const item = Array.isArray(raw) ? raw[idx] : null;
@@ -158,7 +190,7 @@ export function getNormalizedLessonReviews(textbook, lessonId) {
 }
 
 export function normalizeLessonReviewsMap(rawMap = {}, reviewRounds = 3, lessons = []) {
-  const rounds = Math.max(1, Math.floor(Number(reviewRounds) || 3));
+  const rounds = Math.max(0, Math.floor(Number(reviewRounds) || 0));
   const next = {};
   const keys = new Set(Object.keys(rawMap || {}));
   for (const les of lessons || []) {
@@ -181,14 +213,13 @@ export function normalizeLessonReviewsMap(rawMap = {}, reviewRounds = 3, lessons
 }
 
 export function evaluateMainTextbookReview(textbook) {
-  const reviewRounds = Math.max(
-    1,
-    Math.floor(Number(textbook?.reviewRounds) || getDefaultReviewRounds(textbook?.subjectId))
-  );
+  const reviewRounds = getReviewRoundsForTextbook(textbook);
   const prepRounds = getPrepRoundsForTextbook(textbook);
   const reviewMap = textbook?.lessonReviews || {};
   const prepMap = textbook?.lessonPreps || {};
-  const lessonIds = Array.from(new Set([...Object.keys(reviewMap), ...Object.keys(prepMap)]));
+  const lessonIds = Array.from(
+    new Set([...Object.keys(reviewMap), ...Object.keys(prepMap)])
+  );
 
   const prepTotal = lessonIds.length * prepRounds;
   const reviewTotal = lessonIds.length * reviewRounds;
@@ -202,8 +233,10 @@ export function evaluateMainTextbookReview(textbook) {
       const pArr = getNormalizedLessonPreps(textbook, id);
       prepCompleted += pArr.filter((r) => r.completed).length;
     }
-    const rArr = getNormalizedLessonReviews(textbook, id);
-    reviewCompleted += rArr.filter((r) => r.completed).length;
+    if (reviewRounds > 0) {
+      const rArr = getNormalizedLessonReviews(textbook, id);
+      reviewCompleted += rArr.filter((r) => r.completed).length;
+    }
   }
 
   const completedSlots = prepCompleted + reviewCompleted;
@@ -305,6 +338,15 @@ export function getNextRoundForLesson(textbook, lessonId) {
   }
 
   const arr = getNormalizedLessonReviews(textbook, lessonId);
+  if (arr.length === 0) {
+    return {
+      kind: prepArr.length > 0 ? 'prep' : 'review',
+      roundIndex: Math.max(0, prepArr.length - 1),
+      roundNumber: prepArr.length,
+      allDone: true,
+    };
+  }
+
   const nextIdx = arr.findIndex((r) => !r.completed);
   if (nextIdx === -1) {
     return {
@@ -340,11 +382,590 @@ export function getNextMainTextbookReviewTarget(textbook, course) {
   return { lesson: last, ...info };
 }
 
-// --- 주간 시간표 & 순공 가용시간 계산 엔진 ---
+// =========================================================================
+// 복습 루틴 & 장기 망각곡선 추천 엔진
+// =========================================================================
+
+const BASE_LONG_TERM_INTERVALS = [7, 14, 30, 60, 90];
+
+export function getRoutineSettings(state) {
+  const raw = state?.routineSettings || {};
+  return {
+    ...DEFAULT_ROUTINE_SETTINGS,
+    ...raw,
+    dailyLongTermCap: Math.max(
+      0,
+      Math.min(10, Number(raw.dailyLongTermCap ?? DEFAULT_ROUTINE_SETTINGS.dailyLongTermCap))
+    ),
+    catchUpDay: Math.max(
+      0,
+      Math.min(6, Number(raw.catchUpDay ?? DEFAULT_ROUTINE_SETTINGS.catchUpDay))
+    ),
+    conditionMode: CONDITION_MODES[raw.conditionMode] ? raw.conditionMode : 'normal',
+    paused: Boolean(raw.paused),
+  };
+}
+
+export function getRoutineTrackKey(courseId, track = 'shared') {
+  if (!courseId) return '';
+  return track === 'prob' ? `${courseId}__prob` : String(courseId);
+}
+
+export function getDefaultPresetKeyForCourse(course, track = 'shared') {
+  if (!course) return 'sci_routine';
+  if (course.subjectId === 'sub_math') {
+    return track === 'prob' ? 'prob_standard' : 'math_season';
+  }
+  if (course.subjectId === 'sub_kor') return 'kor_prep';
+  if (course.subjectId === 'sub_eng') return 'eng_daily';
+  if (course.subjectId === 'sub_soc') return 'soc_fixed_online';
+  return 'sci_routine';
+}
+
+export function buildRoutineFromPreset(presetKey, course, track = 'shared') {
+  const preset =
+    ROUTINE_PRESET_TEMPLATES.find((p) => p.key === presetKey) ||
+    ROUTINE_PRESET_TEMPLATES[0];
+  const routineKey = getRoutineTrackKey(course?.id || '', track);
+
+  return {
+    id: routineKey,
+    courseId: course?.id || '',
+    track: track === 'prob' ? 'prob' : 'shared',
+    enabled: true,
+    paused: false,
+    presetKey: preset.key,
+    mainTextbookId: '',
+    fixedScheduleOnline: Boolean(preset.fixedScheduleOnline),
+    longTermEnabled: Boolean(preset.longTermEnabled),
+    longTermDensity: preset.longTermDensity || 'standard',
+    steps: (preset.steps || []).map((st, idx) => ({
+      id: `step_${idx + 1}`,
+      label: st.label,
+      kind: st.kind || 'custom',
+      orderMode: st.orderMode || 'sequential',
+      reviewRoundNumber: Number(st.reviewRoundNumber) || 0,
+      subTextbookId: '',
+      dayOffset: Math.max(0, Math.floor(Number(st.dayOffset) || 0)),
+    })),
+  };
+}
+
+export function getCourseRoutine(state, courseId, track = 'shared') {
+  const key = getRoutineTrackKey(courseId, track);
+  return state?.courseRoutines?.[key] || null;
+}
+
+export function findPrimaryMainTextbookForCourse(
+  state,
+  course,
+  track = 'shared',
+  preferredId = ''
+) {
+  const textbooks = Array.isArray(state?.textbooks) ? state.textbooks : [];
+  if (preferredId) {
+    const found = textbooks.find((tb) => tb.id === preferredId && tb.role !== 'sub');
+    if (found) return found;
+  }
+  if (!course) return null;
+  const candidates = textbooks.filter((tb) => {
+    if (tb.courseId !== course.id || tb.role === 'sub') return false;
+    if (course.hasSeparateProbTrack) {
+      return track === 'prob' ? isProbTrackTextbook(tb) : !isProbTrackTextbook(tb);
+    }
+    return true;
+  });
+  return candidates[0] || null;
+}
+
+export function getRoutineStepLogKey(routineKey, lessonId, stepId, dateStr = '') {
+  if (dateStr) {
+    return `${routineKey}::daily::${stepId}::${dateStr}`;
+  }
+  return `${routineKey}::${lessonId}::${stepId}`;
+}
+
+export function getLongTermLogKey(routineKey, lessonId) {
+  return `${routineKey}::${lessonId}`;
+}
+
+export function getLongTermIntervals(density = 'standard') {
+  const preset =
+    LONG_TERM_DENSITY_PRESETS[density] || LONG_TERM_DENSITY_PRESETS.standard;
+  if (!preset.maxLevels || preset.maxLevels <= 0) return [];
+  return BASE_LONG_TERM_INTERVALS.slice(0, preset.maxLevels).map((d) =>
+    Math.max(3, Math.round(d * preset.factor))
+  );
+}
+
+export function isRoutineStepCompleted(
+  state,
+  routine,
+  mainTextbook,
+  lesson,
+  step,
+  targetDate = getKstToday()
+) {
+  if (!routine || !step) return { completed: false, completedAt: '' };
+
+  // 1) 일일 반복(daily) 단계는 해당 날짜 로그 기준
+  if (step.kind === 'daily' || step.orderMode === 'daily') {
+    const dailyKey = getRoutineStepLogKey(routine.id, '', step.id, targetDate);
+    const entry = state?.routineStepLogs?.[dailyKey];
+    return {
+      completed: Boolean(entry?.completed),
+      completedAt: entry?.completedAt || '',
+    };
+  }
+
+  // 2) 본교재 복습 단계는 본교재 회독 체크박스와 직접 동기화
+  if (
+    step.kind === 'main_review' &&
+    mainTextbook &&
+    lesson &&
+    Number(step.reviewRoundNumber) >= 1
+  ) {
+    const revArr = getNormalizedLessonReviews(mainTextbook, lesson.id);
+    const idx = Number(step.reviewRoundNumber) - 1;
+    if (idx >= 0 && idx < revArr.length) {
+      return {
+        completed: Boolean(revArr[idx]?.completed),
+        completedAt: revArr[idx]?.completedAt || '',
+      };
+    }
+  }
+
+  // 3) 부교재 / 커스텀 단계는 routineStepLogs 기준
+  if (lesson) {
+    const logKey = getRoutineStepLogKey(routine.id, lesson.id, step.id);
+    const entry = state?.routineStepLogs?.[logKey];
+    return {
+      completed: Boolean(entry?.completed),
+      completedAt: entry?.completedAt || '',
+    };
+  }
+
+  return { completed: false, completedAt: '' };
+}
+
+export function computeDailyRoutineRecommendations(state, targetDate = getKstToday()) {
+  const settings = getRoutineSettings(state);
+  const dow = getDayOfWeekMon0(targetDate);
+  const isCatchUpDay = dow === settings.catchUpDay;
+
+  const routinesMap = state?.courseRoutines || {};
+  const courses = Array.isArray(state?.courses) ? state.courses : [];
+  const courseMap = new Map(courses.map((c) => [c.id, c]));
+  const textbookMap = new Map((state?.textbooks || []).map((tb) => [tb.id, tb]));
+  const todayTasks = (state?.studyTasks || []).filter((t) => t.date === targetDate);
+
+  const activeRoutines = Object.values(routinesMap).filter(
+    (r) => r && r.enabled && !r.paused && courseMap.has(r.courseId)
+  );
+
+  if (settings.paused) {
+    return {
+      date: targetDate,
+      isPaused: true,
+      isCatchUpDay,
+      conditionMode: settings.conditionMode,
+      shortTermDue: [],
+      dailyHabits: [],
+      longTermDue: [],
+      longTermOverflowCount: 0,
+      upcomingItems: [],
+      allActiveRoutinesCount: activeRoutines.length,
+    };
+  }
+
+  const isAlreadyInTodayTasks = (recId, textbookId, lessonId, reviewRoundIndex) => {
+    return todayTasks.some((t) => {
+      if (t.routineRecId && t.routineRecId === recId) return true;
+      if (
+        textbookId &&
+        lessonId &&
+        typeof reviewRoundIndex === 'number' &&
+        reviewRoundIndex >= 0 &&
+        t.textbookId === textbookId &&
+        t.lessonId === lessonId &&
+        t.reviewRoundIndex === reviewRoundIndex
+      ) {
+        return true;
+      }
+      return false;
+    });
+  };
+
+  const shortTermDue = [];
+  const dailyHabits = [];
+  const longTermCandidates = [];
+  const upcomingItems = [];
+
+  for (const routine of activeRoutines) {
+    const course = courseMap.get(routine.courseId);
+    if (!course) continue;
+    const track = routine.track === 'prob' ? 'prob' : 'shared';
+    const lessons = [...getCourseLessonsForTrack(course, track)].sort(
+      (a, b) => (a.number || 0) - (b.number || 0)
+    );
+    const mainTb = findPrimaryMainTextbookForCourse(
+      state,
+      course,
+      track,
+      routine.mainTextbookId
+    );
+    const unitLabel = course.deliveryType === 'online' ? '강' : '차시';
+    const trackTag = course.hasSeparateProbTrack
+      ? track === 'prob'
+        ? ' [확통]'
+        : ' [대수·미적1]'
+      : '';
+    const steps = Array.isArray(routine.steps) ? routine.steps : [];
+
+    // 1) 일일 반복(daily) 단계 수집 (강좌당 1회)
+    for (const step of steps) {
+      if (step.kind !== 'daily' && step.orderMode !== 'daily') continue;
+      const doneState = isRoutineStepCompleted(
+        state,
+        routine,
+        mainTb,
+        null,
+        step,
+        targetDate
+      );
+      const recId = `daily::${routine.id}::${step.id}::${targetDate}`;
+      dailyHabits.push({
+        recId,
+        category: 'daily',
+        priority: 10,
+        subjectId: course.subjectId,
+        courseId: course.id,
+        track,
+        routineKey: routine.id,
+        lessonId: '',
+        lessonNumber: 0,
+        lessonUnit: unitLabel,
+        stepId: step.id,
+        stepKind: 'daily',
+        textbookId: step.subTextbookId || mainTb?.id || '',
+        reviewRoundIndex: -1,
+        longTermLevel: 0,
+        dueDate: targetDate,
+        overdueDays: 0,
+        title: `[매일] ${getCourseDisplayLabel(course)}${trackTag} · ${step.label}`,
+        subtitle: '매일 반복 루틴',
+        studyType: '복습',
+        completed: doneState.completed,
+        alreadyInTodayTasks: isAlreadyInTodayTasks(recId, '', '', -1),
+      });
+    }
+
+    // 2) 수강 완료된 차시별 단기 루틴 & 장기 복습 평가
+    const lessonSteps = steps.filter(
+      (st) => st.kind !== 'daily' && st.orderMode !== 'daily'
+    );
+    const sequentialSteps = lessonSteps.filter(
+      (st) => (st.orderMode || 'sequential') === 'sequential'
+    );
+    const freeSteps = lessonSteps.filter((st) => st.orderMode === 'free');
+
+    for (const les of lessons) {
+      if (!les.completed) continue;
+      const baseDate = les.completedAt || targetDate;
+      const matchedRange = mainTb
+        ? getLessonRangeForTextbook(les, mainTb)
+        : les.textbookRange || '';
+      const rangePart = matchedRange ? ` (${matchedRange})` : '';
+
+      // 2-a) 순차 단계: 가장 먼저 남은 1개 단계만 노출
+      let allSequentialDone = true;
+      let lastShortTermDoneDate = baseDate;
+
+      for (const st of sequentialSteps) {
+        const doneState = isRoutineStepCompleted(
+          state,
+          routine,
+          mainTb,
+          les,
+          st,
+          targetDate
+        );
+        if (doneState.completed) {
+          if (doneState.completedAt && doneState.completedAt > lastShortTermDoneDate) {
+            lastShortTermDoneDate = doneState.completedAt;
+          }
+          continue;
+        }
+
+        allSequentialDone = false;
+        const logKey = getRoutineStepLogKey(routine.id, les.id, st.id);
+        const logEntry = state?.routineStepLogs?.[logKey];
+        const baseDue = addDaysKst(baseDate, Number(st.dayOffset) || 0);
+        const effectiveDue =
+          logEntry?.snoozedUntil && logEntry.snoozedUntil > baseDue
+            ? logEntry.snoozedUntil
+            : baseDue;
+
+        const overdueDays = diffDays(effectiveDue, targetDate);
+        const subTb = st.subTextbookId ? textbookMap.get(st.subTextbookId) : null;
+        const isMainReview = st.kind === 'main_review' && mainTb;
+        const revRoundNum = Number(st.reviewRoundNumber) || 0;
+        const revRoundIndex =
+          isMainReview && revRoundNum >= 1 ? revRoundNum - 1 : -1;
+
+        const title = isMainReview
+          ? `[복습${revRoundNum}] ${mainTb.title} · ${les.number}${unitLabel}${rangePart}`
+          : subTb
+          ? `[문제풀이] ${subTb.title} · ${getCourseDisplayLabel(course)} ${les.number}${unitLabel} (${st.label})`
+          : `[루틴] ${getCourseDisplayLabel(course)}${trackTag} ${les.number}${unitLabel} · ${st.label}${rangePart}`;
+
+        const recId = `short::${routine.id}::${les.id}::${st.id}`;
+        const item = {
+          recId,
+          category: 'short_term',
+          priority: overdueDays > 0 ? 1 : 2,
+          subjectId: course.subjectId,
+          courseId: course.id,
+          track,
+          routineKey: routine.id,
+          lessonId: les.id,
+          lessonNumber: les.number,
+          lessonUnit: unitLabel,
+          stepId: st.id,
+          stepKind: st.kind,
+          textbookId: isMainReview ? mainTb.id : subTb?.id || '',
+          reviewRoundIndex: revRoundIndex,
+          longTermLevel: 0,
+          dueDate: effectiveDue,
+          overdueDays: Math.max(0, overdueDays),
+          dayOffset: Number(st.dayOffset) || 0,
+          title,
+          subtitle: `${getCourseDisplayLabel(course)}${trackTag} · ${les.number}${unitLabel}${
+            matchedRange ? ` · ${matchedRange}` : ''
+          }`,
+          studyType: st.kind === 'sub_textbook' ? '문제풀이' : '복습',
+          completed: false,
+          alreadyInTodayTasks: isAlreadyInTodayTasks(
+            recId,
+            isMainReview ? mainTb.id : '',
+            les.id,
+            revRoundIndex
+          ),
+        };
+
+        if (effectiveDue <= targetDate) {
+          // 컨디션 '최소' 모드: 당일 복습(offset 0)이거나 2일 이상 밀린 항목만 추천
+          if (
+            settings.conditionMode !== 'min' ||
+            item.dayOffset === 0 ||
+            item.overdueDays >= 2
+          ) {
+            shortTermDue.push(item);
+          }
+        } else if (diffDays(targetDate, effectiveDue) <= 3) {
+          upcomingItems.push(item);
+        }
+        break;
+      }
+
+      // 2-b) 자유 순서 단계 (free)
+      for (const st of freeSteps) {
+        const doneState = isRoutineStepCompleted(
+          state,
+          routine,
+          mainTb,
+          les,
+          st,
+          targetDate
+        );
+        if (doneState.completed) continue;
+
+        const logKey = getRoutineStepLogKey(routine.id, les.id, st.id);
+        const logEntry = state?.routineStepLogs?.[logKey];
+        const baseDue = addDaysKst(baseDate, Number(st.dayOffset) || 0);
+        const effectiveDue =
+          logEntry?.snoozedUntil && logEntry.snoozedUntil > baseDue
+            ? logEntry.snoozedUntil
+            : baseDue;
+        const overdueDays = diffDays(effectiveDue, targetDate);
+        const subTb = st.subTextbookId ? textbookMap.get(st.subTextbookId) : null;
+        const recId = `short::${routine.id}::${les.id}::${st.id}`;
+
+        const item = {
+          recId,
+          category: 'short_term',
+          priority: overdueDays > 0 ? 2 : 3,
+          subjectId: course.subjectId,
+          courseId: course.id,
+          track,
+          routineKey: routine.id,
+          lessonId: les.id,
+          lessonNumber: les.number,
+          lessonUnit: unitLabel,
+          stepId: st.id,
+          stepKind: st.kind,
+          textbookId: subTb?.id || '',
+          reviewRoundIndex: -1,
+          longTermLevel: 0,
+          dueDate: effectiveDue,
+          overdueDays: Math.max(0, overdueDays),
+          dayOffset: Number(st.dayOffset) || 0,
+          title: subTb
+            ? `[문제풀이] ${subTb.title} · ${les.number}${unitLabel} (${st.label})`
+            : `[루틴] ${getCourseDisplayLabel(course)}${trackTag} ${les.number}${unitLabel} · ${st.label}${rangePart}`,
+          subtitle: `${getCourseDisplayLabel(course)}${trackTag} · ${les.number}${unitLabel}`,
+          studyType: st.kind === 'sub_textbook' ? '문제풀이' : '복습',
+          completed: false,
+          alreadyInTodayTasks: isAlreadyInTodayTasks(recId, '', '', -1),
+        };
+
+        if (effectiveDue <= targetDate) {
+          if (settings.conditionMode !== 'min' || item.overdueDays >= 2) {
+            shortTermDue.push(item);
+          }
+        } else if (diffDays(targetDate, effectiveDue) <= 3) {
+          upcomingItems.push(item);
+        }
+      }
+
+      // 2-c) 장기 망각곡선 복습 평가 (순차 단기 루틴이 모두 끝난 차시만 진입)
+      if (
+        allSequentialDone &&
+        routine.longTermEnabled &&
+        routine.longTermDensity !== 'paused'
+      ) {
+        const intervals = getLongTermIntervals(routine.longTermDensity);
+        if (intervals.length === 0) continue;
+
+        const ltKey = getLongTermLogKey(routine.id, les.id);
+        const ltLog = state?.longTermLogs?.[ltKey] || {
+          level: 0,
+          lastReviewedAt: '',
+          nextDueDate: '',
+          snoozedUntil: '',
+          mastered: false,
+        };
+
+        if (ltLog.mastered || ltLog.level >= intervals.length) continue;
+
+        const anchorDate = ltLog.lastReviewedAt || lastShortTermDoneDate || baseDate;
+        const intervalDays = intervals[ltLog.level] || intervals[intervals.length - 1];
+        const computedDue = ltLog.nextDueDate || addDaysKst(anchorDate, intervalDays);
+        const effectiveDue =
+          ltLog.snoozedUntil && ltLog.snoozedUntil > computedDue
+            ? ltLog.snoozedUntil
+            : computedDue;
+
+        const overdueDays = diffDays(effectiveDue, targetDate);
+
+        // 본교재에 남은 복습 회차(예: 복습4, 복습5)가 있으면 자동 연동
+        let linkedRevIdx = -1;
+        if (mainTb) {
+          const revArr = getNormalizedLessonReviews(mainTb, les.id);
+          const nextRev = revArr.findIndex((r) => !r.completed);
+          if (nextRev !== -1) linkedRevIdx = nextRev;
+        }
+
+        const displayLevel = ltLog.level + 1;
+        const recId = `lt::${routine.id}::${les.id}::lv${displayLevel}`;
+        const targetName = mainTb
+          ? mainTb.title
+          : `${getCourseDisplayLabel(course)}${trackTag}`;
+
+        const ltItem = {
+          recId,
+          category: 'long_term',
+          priority: 5,
+          subjectId: course.subjectId,
+          courseId: course.id,
+          track,
+          routineKey: routine.id,
+          lessonId: les.id,
+          lessonNumber: les.number,
+          lessonUnit: unitLabel,
+          stepId: '',
+          stepKind: 'long_term',
+          textbookId: mainTb?.id || '',
+          reviewRoundIndex: linkedRevIdx,
+          longTermLevel: displayLevel,
+          dueDate: effectiveDue,
+          overdueDays: Math.max(0, overdueDays),
+          title:
+            linkedRevIdx >= 0
+              ? `[복습${linkedRevIdx + 1}·장기${displayLevel}차] ${targetName} · ${les.number}${unitLabel}${rangePart}`
+              : `[장기복습 ${displayLevel}차] ${targetName} · ${les.number}${unitLabel}${rangePart}`,
+          subtitle: `${getCourseDisplayLabel(course)}${trackTag} · ${les.number}${unitLabel} · 주기 ${intervalDays}일`,
+          studyType: '복습',
+          completed: false,
+          alreadyInTodayTasks: isAlreadyInTodayTasks(
+            recId,
+            mainTb?.id || '',
+            les.id,
+            linkedRevIdx
+          ),
+        };
+
+        if (effectiveDue <= targetDate) {
+          longTermCandidates.push(ltItem);
+        } else if (diffDays(targetDate, effectiveDue) <= 3) {
+          upcomingItems.push(ltItem);
+        }
+      }
+    }
+  }
+
+  // 정렬: 밀린 일수가 많을수록, 차시 번호가 빠를수록 우선
+  shortTermDue.sort(
+    (a, b) =>
+      b.overdueDays - a.overdueDays ||
+      a.priority - b.priority ||
+      a.lessonNumber - b.lessonNumber
+  );
+
+  longTermCandidates.sort(
+    (a, b) =>
+      b.overdueDays - a.overdueDays ||
+      a.longTermLevel - b.longTermLevel ||
+      a.lessonNumber - b.lessonNumber
+  );
+
+  upcomingItems.sort(
+    (a, b) =>
+      a.dueDate.localeCompare(b.dueDate) || a.lessonNumber - b.lessonNumber
+  );
+
+  const factor = CONDITION_MODES[settings.conditionMode]?.longTermFactor ?? 1;
+  const effectiveCap =
+    factor === 0 ? 0 : Math.ceil(settings.dailyLongTermCap * factor);
+  const longTermDue = longTermCandidates.slice(0, effectiveCap);
+  const longTermOverflowCount = Math.max(
+    0,
+    longTermCandidates.length - longTermDue.length
+  );
+
+  return {
+    date: targetDate,
+    isPaused: false,
+    isCatchUpDay,
+    conditionMode: settings.conditionMode,
+    shortTermDue,
+    dailyHabits,
+    longTermDue,
+    longTermOverflowCount,
+    upcomingItems,
+    allActiveRoutinesCount: activeRoutines.length,
+  };
+}
+
+// =========================================================================
+// 주간 시간표 & 순공 가용시간 계산 엔진
+// =========================================================================
 
 export function buildDefaultWeekTimetable(state, weekStartMonday) {
   const blocks = [];
-  const recurring = Array.isArray(state?.recurringClasses) ? state.recurringClasses : [];
+  const recurring = Array.isArray(state?.recurringClasses)
+    ? state.recurringClasses
+    : [];
 
   for (let dayIdx = 0; dayIdx < 7; dayIdx += 1) {
     const dayDate = addDaysKst(weekStartMonday, dayIdx);
@@ -361,7 +982,8 @@ export function buildDefaultWeekTimetable(state, weekStartMonday) {
         type: blockType,
         title: rc.title,
         subjectId: blockType === 'class' ? rc.subjectId || '' : '',
-        color: blockType === 'fixed' || blockType === 'school' ? rc.color || '' : '',
+        color:
+          blockType === 'fixed' || blockType === 'school' ? rc.color || '' : '',
         recurringId: rc.id,
       });
     }
@@ -380,11 +1002,17 @@ export function getWeekTimetable(state, weekStartMonday) {
     return {
       wakeMin:
         typeof existing.wakeMin === 'number'
-          ? Math.max(TIMETABLE_START_MIN, Math.min(TIMETABLE_END_MIN - 60, existing.wakeMin))
+          ? Math.max(
+              TIMETABLE_START_MIN,
+              Math.min(TIMETABLE_END_MIN - 60, existing.wakeMin)
+            )
           : 7 * 60,
       sleepMin:
         typeof existing.sleepMin === 'number'
-          ? Math.max(TIMETABLE_START_MIN + 60, Math.min(TIMETABLE_END_MIN, existing.sleepMin))
+          ? Math.max(
+              TIMETABLE_START_MIN + 60,
+              Math.min(TIMETABLE_END_MIN, existing.sleepMin)
+            )
           : 24 * 60,
       blocks: Array.isArray(existing.blocks) ? existing.blocks : [],
     };
@@ -401,7 +1029,10 @@ export function calcDayMaxNetStudyMin(weekData, dayIdx) {
   const awakeMin = sleep - wake;
   const intervals = (weekData.blocks || [])
     .filter((b) => b.dayOfWeek === dayIdx)
-    .map((b) => [Math.max(wake, Number(b.startMin) || 0), Math.min(sleep, Number(b.endMin) || 0)])
+    .map((b) => [
+      Math.max(wake, Number(b.startMin) || 0),
+      Math.min(sleep, Number(b.endMin) || 0),
+    ])
     .filter(([s, e]) => e > s)
     .sort((a, b) => a[0] - b[0]);
 
@@ -423,7 +1054,9 @@ export function calcDayMaxNetStudyMin(weekData, dayIdx) {
 }
 
 export function calcWeekNetStudySummary(weekData) {
-  const byDay = Array.from({ length: 7 }, (_, dayIdx) => calcDayMaxNetStudyMin(weekData, dayIdx));
+  const byDay = Array.from({ length: 7 }, (_, dayIdx) =>
+    calcDayMaxNetStudyMin(weekData, dayIdx)
+  );
   const totalMin = byDay.reduce((a, b) => a + b, 0);
   return { byDay, totalMin };
 }
@@ -438,7 +1071,7 @@ export function getDateMaxNetStudySec(state, dateStr) {
 export function buildBackupPayload(state) {
   return {
     app: 'APEX28',
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
     data: state,
   };
@@ -467,20 +1100,49 @@ export function parseAndValidateBackupJson(rawText) {
       ok: true,
       data: {
         ...candidate,
-        instructors: Array.isArray(candidate.instructors) ? candidate.instructors : [],
-        studyTasks: Array.isArray(candidate.studyTasks) ? candidate.studyTasks : [],
-        studySessions: Array.isArray(candidate.studySessions) ? candidate.studySessions : [],
+        instructors: Array.isArray(candidate.instructors)
+          ? candidate.instructors
+          : [],
+        studyTasks: Array.isArray(candidate.studyTasks)
+          ? candidate.studyTasks
+          : [],
+        studySessions: Array.isArray(candidate.studySessions)
+          ? candidate.studySessions
+          : [],
         weeklyTimetables:
-          candidate.weeklyTimetables && typeof candidate.weeklyTimetables === 'object'
+          candidate.weeklyTimetables &&
+          typeof candidate.weeklyTimetables === 'object'
             ? candidate.weeklyTimetables
             : {},
         recurringClasses: Array.isArray(candidate.recurringClasses)
           ? candidate.recurringClasses
           : [],
-        roadmapEvents: Array.isArray(candidate.roadmapEvents) ? candidate.roadmapEvents : [],
+        roadmapEvents: Array.isArray(candidate.roadmapEvents)
+          ? candidate.roadmapEvents
+          : [],
         favoriteEventColors: Array.isArray(candidate.favoriteEventColors)
           ? candidate.favoriteEventColors
           : [...FIXED_EVENT_COLORS],
+        routineSettings:
+          candidate.routineSettings &&
+          typeof candidate.routineSettings === 'object'
+            ? { ...DEFAULT_ROUTINE_SETTINGS, ...candidate.routineSettings }
+            : { ...DEFAULT_ROUTINE_SETTINGS },
+        courseRoutines:
+          candidate.courseRoutines &&
+          typeof candidate.courseRoutines === 'object'
+            ? candidate.courseRoutines
+            : {},
+        routineStepLogs:
+          candidate.routineStepLogs &&
+          typeof candidate.routineStepLogs === 'object'
+            ? candidate.routineStepLogs
+            : {},
+        longTermLogs:
+          candidate.longTermLogs &&
+          typeof candidate.longTermLogs === 'object'
+            ? candidate.longTermLogs
+            : {},
       },
       exportedAt: parsed?.exportedAt || '',
     };

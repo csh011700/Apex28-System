@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
   CheckSquare,
+  Repeat,
   CalendarDays,
   Map as MapIcon,
   GraduationCap,
@@ -15,6 +16,7 @@ import {
   STORAGE_KEY,
   TIMER_KEY,
   FIXED_EVENT_COLORS,
+  DEFAULT_ROUTINE_SETTINGS,
   getKstToday,
   getKstTimeNow,
   addDaysKst,
@@ -28,11 +30,16 @@ import {
   getCourseLessonsForTrack,
   getLessonDurationMin,
   getPrepRoundsForTextbook,
+  getReviewRoundsForTextbook,
   getNormalizedLessonPreps,
   normalizeLessonPrepsMap,
   getNormalizedLessonReviews,
   normalizeLessonReviewsMap,
   isProbTrackTextbook,
+  getRoutineStepLogKey,
+  getLongTermLogKey,
+  getLongTermIntervals,
+  computeDailyRoutineRecommendations,
 } from './utils/progressEngine';
 import {
   loadState,
@@ -44,6 +51,7 @@ import BackupRestoreModal from './components/BackupRestoreModal';
 import FloatingMiniTimerBar from './components/FloatingMiniTimerBar';
 
 import TodayTasksView from './views/TodayTasksView';
+import ReviewRoutineView from './views/ReviewRoutineView';
 import WeeklyTimetableView from './views/WeeklyTimetableView';
 import RoadmapView from './views/RoadmapView';
 import CourseManagementView from './views/CourseManagementView';
@@ -54,6 +62,7 @@ import DashboardView from './views/DashboardView';
 
 const NAV_ITEMS = [
   { key: 'today', label: '오늘의 할 일', shortLabel: '할 일', icon: CheckSquare },
+  { key: 'routine', label: '복습 루틴', shortLabel: '루틴', icon: Repeat },
   { key: 'timetable', label: '주간 시간표', shortLabel: '시간표', icon: CalendarDays },
   { key: 'roadmap', label: '1년 로드맵', shortLabel: '로드맵', icon: MapIcon },
   { key: 'courses', label: '강좌 관리', shortLabel: '강좌', icon: GraduationCap },
@@ -62,8 +71,31 @@ const NAV_ITEMS = [
   { key: 'dashboard', label: '학습 통계', shortLabel: '통계', icon: BarChart3 },
 ];
 
+function hydrateStateWithRoutines(raw) {
+  const base = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ...base,
+    routineSettings:
+      base.routineSettings && typeof base.routineSettings === 'object'
+        ? { ...DEFAULT_ROUTINE_SETTINGS, ...base.routineSettings }
+        : { ...DEFAULT_ROUTINE_SETTINGS },
+    courseRoutines:
+      base.courseRoutines && typeof base.courseRoutines === 'object'
+        ? base.courseRoutines
+        : {},
+    routineStepLogs:
+      base.routineStepLogs && typeof base.routineStepLogs === 'object'
+        ? base.routineStepLogs
+        : {},
+    longTermLogs:
+      base.longTermLogs && typeof base.longTermLogs === 'object'
+        ? base.longTermLogs
+        : {},
+  };
+}
+
 export default function App() {
-  const [state, setState] = useState(() => loadState());
+  const [state, setState] = useState(() => hydrateStateWithRoutines(loadState()));
   const [activeTab, setActiveTab] = useState('today');
   const [activeTextbookId, setActiveTextbookId] = useState('');
   const [showBackupModal, setShowBackupModal] = useState(false);
@@ -101,6 +133,17 @@ export default function App() {
   }, [activeTimer?.taskId, state.studySessions]);
 
   const displayElapsedSec = activeTaskSavedSec + elapsedSec;
+
+  // 오늘의 복습 루틴 남은 개수 (사이드바 배지용)
+  const todayRoutineBadgeCount = useMemo(() => {
+    const recs = computeDailyRoutineRecommendations(state, getKstToday());
+    if (recs.isPaused) return 0;
+    return (
+      recs.shortTermDue.length +
+      recs.dailyHabits.filter((d) => !d.completed).length +
+      recs.longTermDue.length
+    );
+  }, [state]);
 
   // 1) 학습 상태 자동 저장
   useEffect(() => {
@@ -140,21 +183,297 @@ export default function App() {
 
   // --- 백업 데이터 복원 ---
   const handleRestoreState = (restoredData) => {
-    setState(restoredData);
+    const hydrated = hydrateStateWithRoutines(restoredData);
+    setState(hydrated);
     setActiveTextbookId('');
     setPausedTaskIds([]);
-    const firstSub = restoredData.subjects[0]?.id || 'sub_math';
+    const firstSub = hydrated.subjects[0]?.id || 'sub_math';
     const firstInst =
-      restoredData.instructors.find((i) => i.subjectId === firstSub)?.id ||
-      restoredData.instructors[0]?.id ||
+      hydrated.instructors.find((i) => i.subjectId === firstSub)?.id ||
+      hydrated.instructors[0]?.id ||
       '';
     const firstCrs =
-      restoredData.courses.find((c) => c.instructorId === firstInst)?.id ||
-      restoredData.courses[0]?.id ||
+      hydrated.courses.find((c) => c.instructorId === firstInst)?.id ||
+      hydrated.courses[0]?.id ||
       '';
     setSelectedSubjectId(firstSub);
     setSelectedInstructorId(firstInst);
     setSelectedCourseId(firstCrs);
+  };
+
+  // --- 복습 루틴 설정 & 완료·미루기·할 일 전송 핸들러 ---
+  const handleUpdateRoutineSettings = (patch) => {
+    setState((prev) => ({
+      ...prev,
+      routineSettings: {
+        ...DEFAULT_ROUTINE_SETTINGS,
+        ...(prev.routineSettings || {}),
+        ...patch,
+      },
+    }));
+  };
+
+  const handleSaveCourseRoutine = (routineKey, routineObj) => {
+    if (!routineKey || !routineObj) return;
+    setState((prev) => ({
+      ...prev,
+      courseRoutines: {
+        ...(prev.courseRoutines || {}),
+        [routineKey]: { ...routineObj, id: routineKey },
+      },
+    }));
+  };
+
+  const handleDeleteCourseRoutine = (routineKey) => {
+    if (!routineKey) return;
+    setState((prev) => {
+      const next = { ...(prev.courseRoutines || {}) };
+      delete next[routineKey];
+      return { ...prev, courseRoutines: next };
+    });
+  };
+
+  const handleCompleteRoutineItem = (item, targetDate = getKstToday()) => {
+    if (!item) return;
+    const actionDate = targetDate || getKstToday();
+
+    setState((prev) => {
+      let nextTextbooks = prev.textbooks;
+      let nextRoutineStepLogs = { ...(prev.routineStepLogs || {}) };
+      let nextLongTermLogs = { ...(prev.longTermLogs || {}) };
+      let nextTasks = prev.studyTasks;
+
+      // 1) 매일 반복 루틴 토글
+      if (item.category === 'daily') {
+        const dailyKey = getRoutineStepLogKey(
+          item.routineKey,
+          '',
+          item.stepId,
+          actionDate
+        );
+        const nextDone = !item.completed;
+        nextRoutineStepLogs[dailyKey] = {
+          completed: nextDone,
+          completedAt: nextDone ? actionDate : '',
+        };
+        nextTasks = nextTasks.map((t) =>
+          t.routineRecId === item.recId && t.date === actionDate
+            ? {
+                ...t,
+                completed: nextDone,
+                completedAt: nextDone ? actionDate : '',
+              }
+            : t
+        );
+        return {
+          ...prev,
+          routineStepLogs: nextRoutineStepLogs,
+          studyTasks: nextTasks,
+        };
+      }
+
+      // 2) 단기 복습 루틴 완료
+      if (item.category === 'short_term') {
+        if (
+          item.stepKind === 'main_review' &&
+          item.textbookId &&
+          item.lessonId &&
+          item.reviewRoundIndex >= 0
+        ) {
+          nextTextbooks = nextTextbooks.map((tb) => {
+            if (tb.id !== item.textbookId) return tb;
+            const arr = getNormalizedLessonReviews(tb, item.lessonId);
+            const updatedArr = arr.map((r, idx) =>
+              idx === item.reviewRoundIndex
+                ? { completed: true, completedAt: actionDate }
+                : r
+            );
+            return {
+              ...tb,
+              lessonReviews: {
+                ...(tb.lessonReviews || {}),
+                [item.lessonId]: updatedArr,
+              },
+            };
+          });
+        }
+
+        if (item.routineKey && item.lessonId && item.stepId) {
+          const logKey = getRoutineStepLogKey(
+            item.routineKey,
+            item.lessonId,
+            item.stepId
+          );
+          nextRoutineStepLogs[logKey] = {
+            ...(nextRoutineStepLogs[logKey] || {}),
+            completed: true,
+            completedAt: actionDate,
+            snoozedUntil: '',
+          };
+        }
+      }
+
+      // 3) 장기 망각곡선 복습 완료
+      if (item.category === 'long_term') {
+        if (
+          item.textbookId &&
+          item.lessonId &&
+          typeof item.reviewRoundIndex === 'number' &&
+          item.reviewRoundIndex >= 0
+        ) {
+          nextTextbooks = nextTextbooks.map((tb) => {
+            if (tb.id !== item.textbookId) return tb;
+            const arr = getNormalizedLessonReviews(tb, item.lessonId);
+            const updatedArr = arr.map((r, idx) =>
+              idx === item.reviewRoundIndex
+                ? { completed: true, completedAt: actionDate }
+                : r
+            );
+            return {
+              ...tb,
+              lessonReviews: {
+                ...(tb.lessonReviews || {}),
+                [item.lessonId]: updatedArr,
+              },
+            };
+          });
+        }
+
+        if (item.routineKey && item.lessonId) {
+          const routine = prev.courseRoutines?.[item.routineKey];
+          const intervals = getLongTermIntervals(
+            routine?.longTermDensity || 'standard'
+          );
+          const ltKey = getLongTermLogKey(item.routineKey, item.lessonId);
+          const cur = nextLongTermLogs[ltKey] || {
+            level: 0,
+            lastReviewedAt: '',
+            nextDueDate: '',
+            snoozedUntil: '',
+            mastered: false,
+          };
+          const nextLevel = (Number(cur.level) || 0) + 1;
+          const mastered = nextLevel >= intervals.length;
+          const nextInterval =
+            !mastered && intervals[nextLevel] ? intervals[nextLevel] : 0;
+
+          nextLongTermLogs[ltKey] = {
+            level: nextLevel,
+            lastReviewedAt: actionDate,
+            nextDueDate: mastered ? '' : addDaysKst(actionDate, nextInterval),
+            snoozedUntil: '',
+            mastered,
+          };
+        }
+      }
+
+      // 오늘 할 일에 이미 들어가 있는 동일 추천 항목이 있으면 함께 완료 처리
+      nextTasks = nextTasks.map((t) =>
+        t.routineRecId === item.recId && !t.completed
+          ? { ...t, completed: true, completedAt: actionDate }
+          : t
+      );
+
+      return {
+        ...prev,
+        textbooks: nextTextbooks,
+        routineStepLogs: nextRoutineStepLogs,
+        longTermLogs: nextLongTermLogs,
+        studyTasks: nextTasks,
+      };
+    });
+  };
+
+  const handleSnoozeRoutineItem = (
+    item,
+    deltaDays = 1,
+    baseDate = getKstToday()
+  ) => {
+    if (!item || item.category === 'daily') return;
+    const snoozedUntil = addDaysKst(baseDate || getKstToday(), deltaDays);
+
+    setState((prev) => {
+      if (item.category === 'short_term' && item.routineKey && item.lessonId && item.stepId) {
+        const logKey = getRoutineStepLogKey(
+          item.routineKey,
+          item.lessonId,
+          item.stepId
+        );
+        return {
+          ...prev,
+          routineStepLogs: {
+            ...(prev.routineStepLogs || {}),
+            [logKey]: {
+              ...(prev.routineStepLogs?.[logKey] || {}),
+              snoozedUntil,
+            },
+          },
+        };
+      }
+
+      if (item.category === 'long_term' && item.routineKey && item.lessonId) {
+        const ltKey = getLongTermLogKey(item.routineKey, item.lessonId);
+        return {
+          ...prev,
+          longTermLogs: {
+            ...(prev.longTermLogs || {}),
+            [ltKey]: {
+              ...(prev.longTermLogs?.[ltKey] || { level: 0 }),
+              snoozedUntil,
+            },
+          },
+        };
+      }
+
+      return prev;
+    });
+  };
+
+  const handleSendRoutineToToday = (item, targetDate = getKstToday()) => {
+    if (!item) return;
+    const dateStr = targetDate || getKstToday();
+
+    setState((prev) => {
+      const exists = prev.studyTasks.some(
+        (t) =>
+          t.date === dateStr &&
+          ((t.routineRecId && t.routineRecId === item.recId) ||
+            t.title === item.title)
+      );
+      if (exists) return prev;
+
+      const newTask = {
+        id: uid('task'),
+        date: dateStr,
+        subjectId: item.subjectId,
+        title: item.title,
+        studyType: item.studyType || '복습',
+        completed: false,
+        completedAt: '',
+        courseId: item.courseId || '',
+        textbookId: item.textbookId || '',
+        lessonId: item.lessonId || '',
+        mathTrack: item.track === 'prob' ? 'prob' : '',
+        prepRoundIndex: -1,
+        reviewRoundIndex:
+          typeof item.reviewRoundIndex === 'number' ? item.reviewRoundIndex : -1,
+        checklistItemId: '',
+        rangeStart: 0,
+        rangeEnd: 0,
+        createdRangeLogId: '',
+        createdStudySessionId: '',
+        routineRecId: item.recId || '',
+        routineCategory: item.category || '',
+        routineKey: item.routineKey || '',
+        routineStepId: item.stepId || '',
+        routineLongTermLevel: item.longTermLevel || 0,
+      };
+
+      return {
+        ...prev,
+        studyTasks: [newTask, ...prev.studyTasks],
+      };
+    });
   };
 
   // --- 주간 시간표 & 1년 로드맵 핸들러 ---
@@ -336,7 +655,7 @@ export default function App() {
     }));
   };
 
-  // --- 할 일 CRUD & 양방향 진도 연동 ---
+  // --- 할 일 CRUD & 양방향 진도·루틴 연동 ---
   const handleAddTask = (payload) => {
     const newTask = {
       id: uid('task'),
@@ -359,6 +678,11 @@ export default function App() {
       rangeEnd: Number(payload.rangeEnd) || 0,
       createdRangeLogId: '',
       createdStudySessionId: '',
+      routineRecId: payload.routineRecId || '',
+      routineCategory: payload.routineCategory || '',
+      routineKey: payload.routineKey || '',
+      routineStepId: payload.routineStepId || '',
+      routineLongTermLevel: payload.routineLongTermLevel || 0,
     };
 
     setState((prev) => ({
@@ -369,6 +693,7 @@ export default function App() {
 
   const handleToggleTask = (taskId) => {
     const today = getKstToday();
+    const nowTime = getKstTimeNow();
 
     // 현재 상단 타임박스에 잡혀 있는 할 일을 바로 완료 체크하면 그때까지의 시간을 합산 저장하고 타이머 종료
     const currentTask = state.studyTasks.find((t) => t.id === taskId);
@@ -391,7 +716,9 @@ export default function App() {
           durationSec: finalSec,
           source: 'timer',
           startedAt: activeTimer.startedAt || '',
-          endedAt: getKstTimeNow(),
+          endedAt: nowTime,
+          startTime: activeTimer.startedAt || '',
+          endTime: nowTime,
           memo: '',
         };
       }
@@ -407,9 +734,12 @@ export default function App() {
       if (!target) return prev;
 
       const nextCompleted = !target.completed;
+      const actionDate = target.date || today;
       let nextCourses = prev.courses;
       let nextTextbooks = prev.textbooks;
       let nextStudySessions = prev.studySessions;
+      let nextRoutineStepLogs = prev.routineStepLogs || {};
+      let nextLongTermLogs = prev.longTermLogs || {};
       let nextCreatedRangeLogId = target.createdRangeLogId || '';
       let nextCreatedStudySessionId = target.createdStudySessionId || '';
 
@@ -429,7 +759,7 @@ export default function App() {
                   ? {
                       ...les,
                       completed: nextCompleted,
-                      completedAt: nextCompleted ? today : '',
+                      completedAt: nextCompleted ? actionDate : '',
                     }
                   : les
               ),
@@ -442,7 +772,7 @@ export default function App() {
                 ? {
                     ...les,
                     completed: nextCompleted,
-                    completedAt: nextCompleted ? today : '',
+                    completedAt: nextCompleted ? actionDate : '',
                   }
                 : les
             ),
@@ -465,7 +795,7 @@ export default function App() {
               nextCreatedStudySessionId = newSessId;
               const autoSession = {
                 id: newSessId,
-                date: target.date || today,
+                date: actionDate,
                 subjectId: target.subjectId,
                 taskId: target.id,
                 title: target.title,
@@ -473,7 +803,9 @@ export default function App() {
                 durationSec: autoDurationMin * 60,
                 source: 'auto_class',
                 startedAt: '',
-                endedAt: getKstTimeNow(),
+                endedAt: nowTime,
+                startTime: '',
+                endTime: nowTime,
                 memo: '현강 완료 자동 반영',
               };
               nextStudySessions = [autoSession, ...nextStudySessions];
@@ -488,7 +820,7 @@ export default function App() {
         }
       }
 
-      // 2-a) [국어 본교재 예습] 할 일 -> 본교재 해당 차시 예습 체크박스 동기화
+      // 2-a) [본교재 예습] 할 일 -> 본교재 해당 차시 예습 체크박스 동기화
       if (target.textbookId && target.lessonId && target.prepRoundIndex >= 0) {
         nextTextbooks = nextTextbooks.map((tb) => {
           if (tb.id !== target.textbookId) return tb;
@@ -498,7 +830,7 @@ export default function App() {
             idx === target.prepRoundIndex
               ? {
                   completed: nextCompleted,
-                  completedAt: nextCompleted ? today : '',
+                  completedAt: nextCompleted ? actionDate : '',
                 }
               : item
           );
@@ -521,7 +853,7 @@ export default function App() {
             idx === target.reviewRoundIndex
               ? {
                   completed: nextCompleted,
-                  completedAt: nextCompleted ? today : '',
+                  completedAt: nextCompleted ? actionDate : '',
                 }
               : item
           );
@@ -553,7 +885,7 @@ export default function App() {
                     ? {
                         ...chk,
                         completed: nextCompleted,
-                        completedAt: nextCompleted ? today : '',
+                        completedAt: nextCompleted ? actionDate : '',
                       }
                     : chk
                 ),
@@ -589,7 +921,8 @@ export default function App() {
                       id: newLogId,
                       start: Math.min(target.rangeStart, target.rangeEnd),
                       end: Math.max(target.rangeStart, target.rangeEnd),
-                      date: target.date || today,
+                      date: actionDate,
+                      note: '오늘의 할 일 완료 연동',
                       memo: '오늘의 할 일 완료 연동',
                     },
                     ...(st.rangeLogs || []),
@@ -619,6 +952,91 @@ export default function App() {
         }
       }
 
+      // 5) [복습 루틴 연동] 할 일 완료/취소 동기화
+      if (target.routineKey) {
+        if (target.routineCategory === 'daily' && target.routineStepId) {
+          const dailyKey = getRoutineStepLogKey(
+            target.routineKey,
+            '',
+            target.routineStepId,
+            actionDate
+          );
+          nextRoutineStepLogs = {
+            ...nextRoutineStepLogs,
+            [dailyKey]: {
+              completed: nextCompleted,
+              completedAt: nextCompleted ? actionDate : '',
+            },
+          };
+        } else if (
+          target.routineCategory === 'short_term' &&
+          target.lessonId &&
+          target.routineStepId
+        ) {
+          const logKey = getRoutineStepLogKey(
+            target.routineKey,
+            target.lessonId,
+            target.routineStepId
+          );
+          nextRoutineStepLogs = {
+            ...nextRoutineStepLogs,
+            [logKey]: {
+              ...(nextRoutineStepLogs[logKey] || {}),
+              completed: nextCompleted,
+              completedAt: nextCompleted ? actionDate : '',
+              snoozedUntil: '',
+            },
+          };
+        } else if (
+          target.routineCategory === 'long_term' &&
+          target.lessonId
+        ) {
+          const routine = prev.courseRoutines?.[target.routineKey];
+          const intervals = getLongTermIntervals(
+            routine?.longTermDensity || 'standard'
+          );
+          const ltKey = getLongTermLogKey(target.routineKey, target.lessonId);
+          const cur = nextLongTermLogs[ltKey] || {
+            level: 0,
+            lastReviewedAt: '',
+            nextDueDate: '',
+            snoozedUntil: '',
+            mastered: false,
+          };
+
+          if (nextCompleted) {
+            const nextLevel = (Number(cur.level) || 0) + 1;
+            const mastered = nextLevel >= intervals.length;
+            const nextInterval =
+              !mastered && intervals[nextLevel] ? intervals[nextLevel] : 0;
+            nextLongTermLogs = {
+              ...nextLongTermLogs,
+              [ltKey]: {
+                level: nextLevel,
+                lastReviewedAt: actionDate,
+                nextDueDate: mastered
+                  ? ''
+                  : addDaysKst(actionDate, nextInterval),
+                snoozedUntil: '',
+                mastered,
+              },
+            };
+          } else {
+            const prevLevel = Math.max(0, (Number(cur.level) || 0) - 1);
+            nextLongTermLogs = {
+              ...nextLongTermLogs,
+              [ltKey]: {
+                ...cur,
+                level: prevLevel,
+                nextDueDate: actionDate,
+                snoozedUntil: '',
+                mastered: false,
+              },
+            };
+          }
+        }
+      }
+
       if (completedSessionToAppend) {
         nextStudySessions = [completedSessionToAppend, ...nextStudySessions];
       }
@@ -628,7 +1046,7 @@ export default function App() {
           ? {
               ...t,
               completed: nextCompleted,
-              completedAt: nextCompleted ? today : '',
+              completedAt: nextCompleted ? actionDate : '',
               createdRangeLogId: nextCreatedRangeLogId,
               createdStudySessionId: nextCreatedStudySessionId,
             }
@@ -641,6 +1059,8 @@ export default function App() {
         textbooks: nextTextbooks,
         studyTasks: nextTasks,
         studySessions: nextStudySessions,
+        routineStepLogs: nextRoutineStepLogs,
+        longTermLogs: nextLongTermLogs,
       };
     });
   };
@@ -656,38 +1076,34 @@ export default function App() {
     }));
   };
 
-  const handleSaveLessonRange = (courseId, lessonId, rangeText, track = 'shared') => {
+  const handleSaveLessonRange = (
+    courseId,
+    lessonId,
+    rangeText,
+    track = 'shared',
+    specificTextbookId = ''
+  ) => {
     setState((prev) => {
-      const linkedMainIds = prev.textbooks
-        .filter((tb) => {
-          if (tb.courseId !== courseId || tb.role === 'sub') return false;
-          if (track === 'prob') return isProbTrackTextbook(tb);
-          return !isProbTrackTextbook(tb);
-        })
-        .map((tb) => tb.id);
+      const linkedMainIds = specificTextbookId
+        ? [specificTextbookId]
+        : prev.textbooks
+            .filter((tb) => {
+              if (tb.courseId !== courseId || tb.role === 'sub') return false;
+              if (track === 'prob') return isProbTrackTextbook(tb);
+              return !isProbTrackTextbook(tb);
+            })
+            .map((tb) => tb.id);
+
+      const specificTb = specificTextbookId
+        ? prev.textbooks.find((tb) => tb.id === specificTextbookId) || null
+        : null;
+      const shouldUpdateDefaultRange =
+        !specificTb || specificTb.subjectId !== 'sub_math';
 
       const nextCourses = prev.courses.map((crs) => {
         if (crs.id !== courseId) return crs;
-        if (crs.hasSeparateProbTrack && track === 'prob') {
-          return {
-            ...crs,
-            probLessons: (crs.probLessons || []).map((les) => {
-              if (les.id !== lessonId) return les;
-              const nextByTb = { ...(les.rangesByTextbook || {}) };
-              for (const tbId of linkedMainIds) {
-                nextByTb[tbId] = rangeText;
-              }
-              return {
-                ...les,
-                textbookRange: rangeText,
-                rangesByTextbook: nextByTb,
-              };
-            }),
-          };
-        }
-        return {
-          ...crs,
-          lessons: (crs.lessons || []).map((les) => {
+        const updateList = (list = []) =>
+          list.map((les) => {
             if (les.id !== lessonId) return les;
             const nextByTb = { ...(les.rangesByTextbook || {}) };
             for (const tbId of linkedMainIds) {
@@ -695,11 +1111,15 @@ export default function App() {
             }
             return {
               ...les,
-              textbookRange: rangeText,
+              ...(shouldUpdateDefaultRange ? { textbookRange: rangeText } : {}),
               rangesByTextbook: nextByTb,
             };
-          }),
-        };
+          });
+
+        if (crs.hasSeparateProbTrack && track === 'prob') {
+          return { ...crs, probLessons: updateList(crs.probLessons) };
+        }
+        return { ...crs, lessons: updateList(crs.lessons) };
       });
 
       return { ...prev, courses: nextCourses };
@@ -733,7 +1153,7 @@ export default function App() {
     });
   };
 
-  // --- 강사 · 강좌 · 교재 CRUD ---
+  // --- 강사 · 강좌 · 교재 CRUD & 교재 상세 액션 ---
   const handleAddInstructor = (subjectId, name) => {
     const newInst = { id: uid('inst'), subjectId, name };
     setState((prev) => ({
@@ -799,7 +1219,7 @@ export default function App() {
         const targetCourse = nextCourses.find((c) => c.id === courseId);
         nextTextbooks = prev.textbooks.map((tb) => {
           if (tb.courseId !== courseId || tb.role === 'sub') return tb;
-          const rounds = tb.reviewRounds || getDefaultReviewRounds(tb.subjectId);
+          const rounds = getReviewRoundsForTextbook(tb);
           const prepRounds = getPrepRoundsForTextbook(tb);
           const targetLessons =
             targetCourse?.hasSeparateProbTrack && isProbTrackTextbook(tb)
@@ -833,16 +1253,14 @@ export default function App() {
     const isSub = payload.role === 'sub';
     const rounds = isSub
       ? 1
-      : Math.max(
-          1,
-          Number(payload.reviewRounds) || getDefaultReviewRounds(payload.subjectId)
-        );
-    const prepRounds =
-      !isSub && payload.subjectId === 'sub_kor'
-        ? payload.prepRounds !== undefined
-          ? Math.max(0, Math.min(10, Math.floor(Number(payload.prepRounds) || 0)))
-          : getDefaultPrepRounds(payload.subjectId)
-        : 0;
+      : payload.reviewRounds !== undefined
+      ? Math.max(0, Math.min(15, Math.floor(Number(payload.reviewRounds) || 0)))
+      : getDefaultReviewRounds(payload.subjectId);
+    const prepRounds = !isSub
+      ? payload.prepRounds !== undefined
+        ? Math.max(0, Math.min(10, Math.floor(Number(payload.prepRounds) || 0)))
+        : getDefaultPrepRounds(payload.subjectId)
+      : 0;
     const linkedCourse = payload.courseId
       ? state.courses.find((c) => c.id === payload.courseId)
       : null;
@@ -910,13 +1328,14 @@ export default function App() {
             : [];
           merged.lessonReviews = normalizeLessonReviewsMap(
             merged.lessonReviews,
-            merged.reviewRounds || getDefaultReviewRounds(merged.subjectId),
+            getReviewRoundsForTextbook(merged),
             targetLessons
           );
-          if (merged.subjectId === 'sub_kor') {
+          const nextPrepRounds = getPrepRoundsForTextbook(merged);
+          if (nextPrepRounds > 0 || patch.prepRounds !== undefined) {
             merged.lessonPreps = normalizeLessonPrepsMap(
               merged.lessonPreps,
-              getPrepRoundsForTextbook(merged),
+              nextPrepRounds,
               targetLessons
             );
           }
@@ -936,11 +1355,223 @@ export default function App() {
     }
   };
 
+  const handleToggleMainLessonPrep = (tbId, lessonId, roundIdx) => {
+    const today = getKstToday();
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const arr = getNormalizedLessonPreps(tb, lessonId);
+        if (roundIdx < 0 || roundIdx >= arr.length) return tb;
+        const updated = arr.map((item, idx) =>
+          idx === roundIdx
+            ? {
+                completed: !item.completed,
+                completedAt: !item.completed ? today : '',
+              }
+            : item
+        );
+        return {
+          ...tb,
+          lessonPreps: {
+            ...(tb.lessonPreps || {}),
+            [lessonId]: updated,
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleToggleMainLessonReview = (tbId, lessonId, roundIdx) => {
+    const today = getKstToday();
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const arr = getNormalizedLessonReviews(tb, lessonId);
+        if (roundIdx < 0 || roundIdx >= arr.length) return tb;
+        const updated = arr.map((item, idx) =>
+          idx === roundIdx
+            ? {
+                completed: !item.completed,
+                completedAt: !item.completed ? today : '',
+              }
+            : item
+        );
+        return {
+          ...tb,
+          lessonReviews: {
+            ...(tb.lessonReviews || {}),
+            [lessonId]: updated,
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleAddChecklistItem = (tbId, stageKey, title) => {
+    if (!title) return;
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              checklist: [
+                ...(st.checklist || []),
+                { id: uid('chk'), title, completed: false, completedAt: '' },
+              ],
+            },
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleBulkAddChecklist = (tbId, stageKey, titles = []) => {
+    if (!Array.isArray(titles) || titles.length === 0) return;
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        const added = titles.map((t) => ({
+          id: uid('chk'),
+          title: t,
+          completed: false,
+          completedAt: '',
+        }));
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              checklist: [...(st.checklist || []), ...added],
+            },
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleToggleChecklistItem = (tbId, stageKey, itemId) => {
+    const today = getKstToday();
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              checklist: (st.checklist || []).map((c) =>
+                c.id === itemId
+                  ? {
+                      ...c,
+                      completed: !c.completed,
+                      completedAt: !c.completed ? today : '',
+                    }
+                  : c
+              ),
+            },
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleDeleteChecklistItem = (tbId, stageKey, itemId) => {
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              checklist: (st.checklist || []).filter((c) => c.id !== itemId),
+            },
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleAddRangeLog = (tbId, stageKey, start, end, note = '') => {
+    const today = getKstToday();
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              rangeLogs: [
+                ...(st.rangeLogs || []),
+                {
+                  id: uid('rl'),
+                  start: Math.min(start, end),
+                  end: Math.max(start, end),
+                  date: today,
+                  note,
+                  memo: note,
+                },
+              ],
+            },
+          },
+        };
+      }),
+    }));
+  };
+
+  const handleDeleteRangeLog = (tbId, stageKey, logId) => {
+    setState((prev) => ({
+      ...prev,
+      textbooks: prev.textbooks.map((tb) => {
+        if (tb.id !== tbId) return tb;
+        const stages = tb.stages || createEmptyStages();
+        const st = stages[stageKey] || { checklist: [], rangeLogs: [] };
+        return {
+          ...tb,
+          stages: {
+            ...stages,
+            [stageKey]: {
+              ...st,
+              rangeLogs: (st.rangeLogs || []).filter((lg) => lg.id !== logId),
+            },
+          },
+        };
+      }),
+    }));
+  };
+
   // --- 타이머 & 공부 세션 핸들러 ---
   const commitActiveTimerSession = (timer, memo = '') => {
     if (!timer) return;
     const finalSec = computeTimerElapsed(timer);
     if (finalSec > 0) {
+      const endNow = getKstTimeNow();
       const newSession = {
         id: uid('sess'),
         date: getKstToday(),
@@ -951,7 +1582,9 @@ export default function App() {
         durationSec: finalSec,
         source: 'timer',
         startedAt: timer.startedAt || '',
-        endedAt: getKstTimeNow(),
+        endedAt: endNow,
+        startTime: timer.startedAt || '',
+        endTime: endNow,
         memo: typeof memo === 'string' ? memo : '',
       };
       setState((prev) => ({
@@ -1020,6 +1653,28 @@ export default function App() {
     }
   };
 
+  const handlePauseTimer = () => {
+    setActiveTimer((prev) => {
+      if (!prev || !prev.isRunning) return prev;
+      return {
+        ...prev,
+        accumulatedSec: computeTimerElapsed(prev),
+        isRunning: false,
+      };
+    });
+  };
+
+  const handleResumeTimer = () => {
+    setActiveTimer((prev) => {
+      if (!prev || prev.isRunning) return prev;
+      return {
+        ...prev,
+        lastResumedMs: Date.now(),
+        isRunning: true,
+      };
+    });
+  };
+
   const handleTogglePauseTimer = () => {
     setActiveTimer((prev) => {
       if (!prev) return null;
@@ -1048,6 +1703,20 @@ export default function App() {
     setActiveTimer(null);
   };
 
+  const handleStopAndSaveTimer = ({ markTaskCompleted = false } = {}) => {
+    if (!activeTimer) return;
+    if (markTaskCompleted && activeTimer.taskId) {
+      const targetTask = state.studyTasks.find(
+        (t) => t.id === activeTimer.taskId
+      );
+      if (targetTask && !targetTask.completed) {
+        handleToggleTask(targetTask.id);
+        return;
+      }
+    }
+    handleSaveFinishTimer('');
+  };
+
   const handleDiscardTimer = () => {
     setActiveTimer(null);
   };
@@ -1055,6 +1724,13 @@ export default function App() {
   const handleAddManualSession = (sessionData) => {
     const newSession = {
       id: uid('sess'),
+      taskId: '',
+      source: 'manual',
+      startedAt: '',
+      endedAt: '',
+      startTime: '',
+      endTime: '',
+      memo: '',
       ...sessionData,
     };
     setState((prev) => ({
@@ -1078,14 +1754,6 @@ export default function App() {
         : null,
     [state.textbooks, activeTextbookId]
   );
-
-  const activeTextbookSubject = activeTextbook
-    ? state.subjects.find((s) => s.id === activeTextbook.subjectId) || null
-    : null;
-
-  const activeTextbookCourse = activeTextbook?.courseId
-    ? state.courses.find((c) => c.id === activeTextbook.courseId) || null
-    : null;
 
   const showFloatingTimer =
     Boolean(activeTimer) && (activeTab !== 'timer' || Boolean(activeTextbook));
@@ -1152,12 +1820,28 @@ export default function App() {
               >
                 <Icon className="w-4 h-4 shrink-0" />
                 {!sidebarCollapsed && <span className="truncate">{label}</span>}
+                {key === 'routine' && todayRoutineBadgeCount > 0 && (
+                  <span
+                    className={`${
+                      sidebarCollapsed
+                        ? 'absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-blue-600'
+                        : 'ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-mono font-bold ' +
+                          (active
+                            ? 'bg-white text-black'
+                            : 'bg-blue-600 text-white')
+                    }`}
+                  >
+                    {!sidebarCollapsed && todayRoutineBadgeCount}
+                  </span>
+                )}
                 {key === 'timer' && activeTimer && (
                   <span
                     className={`w-2 h-2 rounded-full ${
                       sidebarCollapsed ? 'absolute top-2 right-2' : 'ml-auto'
                     } ${
-                      activeTimer.isRunning ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'
+                      activeTimer.isRunning
+                        ? 'bg-emerald-500 animate-pulse'
+                        : 'bg-amber-400'
                     }`}
                   />
                 )}
@@ -1217,17 +1901,25 @@ export default function App() {
         <main className="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 py-5 pb-24 md:pb-10">
           {activeTextbook ? (
             <TextbookDetailView
+              state={state}
               textbook={activeTextbook}
-              subject={activeTextbookSubject}
-              course={activeTextbookCourse}
-              courses={state.courses}
+              textbookId={activeTextbook.id}
               onBack={() => setActiveTextbookId('')}
               onUpdateTextbook={handleUpdateTextbook}
-              onUpdateCourse={handleUpdateCourse}
               onDeleteTextbook={handleDeleteTextbook}
+              onToggleMainLessonPrep={handleToggleMainLessonPrep}
+              onToggleMainLessonReview={handleToggleMainLessonReview}
+              onSaveLessonRange={handleSaveLessonRange}
+              onAddChecklistItem={handleAddChecklistItem}
+              onBulkAddChecklist={handleBulkAddChecklist}
+              onToggleChecklistItem={handleToggleChecklistItem}
+              onDeleteChecklistItem={handleDeleteChecklistItem}
+              onAddRangeLog={handleAddRangeLog}
+              onDeleteRangeLog={handleDeleteRangeLog}
               onSendToTodayTask={(payload) =>
-                handleAddTask({ ...payload, date: getKstToday() })
+                handleAddTask({ ...payload, date: payload.date || getKstToday() })
               }
+              onNavigateToRoutine={() => handleNavigate('routine')}
             />
           ) : (
             <>
@@ -1242,6 +1934,21 @@ export default function App() {
                   onSaveLessonRange={handleSaveLessonRange}
                   onImportYesterdayTasks={handleImportYesterdayTasks}
                   onRequestStartTimer={handleRequestStartTimer}
+                  onSendRoutineToToday={handleSendRoutineToToday}
+                  onSnoozeRoutineItem={handleSnoozeRoutineItem}
+                  onNavigateToRoutine={() => handleNavigate('routine')}
+                />
+              )}
+
+              {activeTab === 'routine' && (
+                <ReviewRoutineView
+                  state={state}
+                  onUpdateRoutineSettings={handleUpdateRoutineSettings}
+                  onSaveCourseRoutine={handleSaveCourseRoutine}
+                  onDeleteCourseRoutine={handleDeleteCourseRoutine}
+                  onCompleteRoutineItem={handleCompleteRoutineItem}
+                  onSnoozeRoutineItem={handleSnoozeRoutineItem}
+                  onSendRoutineToToday={handleSendRoutineToToday}
                 />
               )}
 
@@ -1298,9 +2005,10 @@ export default function App() {
                   state={state}
                   activeTimer={activeTimer}
                   elapsedSec={displayElapsedSec}
-                  onStartTimer={startNewTimerNow}
-                  onTogglePauseTimer={handleTogglePauseTimer}
-                  onSaveFinishTimer={handleSaveFinishTimer}
+                  onStartTimer={handleRequestStartTimer}
+                  onPauseTimer={handlePauseTimer}
+                  onResumeTimer={handleResumeTimer}
+                  onStopAndSaveTimer={handleStopAndSaveTimer}
                   onDiscardTimer={handleDiscardTimer}
                   onAddManualSession={handleAddManualSession}
                   onDeleteSession={handleDeleteSession}
@@ -1320,7 +2028,7 @@ export default function App() {
       </div>
 
       {/* 모바일 하단 탭 바 */}
-      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-300 grid grid-cols-7 h-16 px-0.5">
+      <nav className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-300 grid grid-cols-8 h-16 px-0.5">
         {NAV_ITEMS.map(({ key, shortLabel, icon: Icon }) => {
           const active = activeTab === key && !activeTextbook;
           return (
@@ -1334,10 +2042,15 @@ export default function App() {
             >
               <Icon className="w-4 h-4" />
               <span>{shortLabel}</span>
+              {key === 'routine' && todayRoutineBadgeCount > 0 && (
+                <span className="absolute top-2 right-1.5 w-2 h-2 rounded-full bg-blue-600" />
+              )}
               {key === 'timer' && activeTimer && (
                 <span
-                  className={`absolute top-2 right-2 w-2 h-2 rounded-full ${
-                    activeTimer.isRunning ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'
+                  className={`absolute top-2 right-1.5 w-2 h-2 rounded-full ${
+                    activeTimer.isRunning
+                      ? 'bg-emerald-500 animate-pulse'
+                      : 'bg-amber-400'
                   }`}
                 />
               )}

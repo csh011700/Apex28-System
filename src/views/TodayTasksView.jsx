@@ -2,6 +2,8 @@ import React, { useState, useMemo, useEffect } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Plus,
   Play,
   Clock,
@@ -10,6 +12,8 @@ import {
   Circle,
   Download,
   BookOpen,
+  Repeat,
+  Check,
 } from 'lucide-react';
 import {
   STUDY_TYPES,
@@ -30,6 +34,7 @@ import {
   getNormalizedLessonReviews,
   isProbTrackTextbook,
   getDateMaxNetStudySec,
+  computeDailyRoutineRecommendations,
 } from '../utils/progressEngine';
 
 const SUBJECT_SORT_ORDER = ['sub_math', 'sub_kor', 'sub_eng', 'sub_sci', 'sub_soc'];
@@ -88,10 +93,14 @@ export default function TodayTasksView({
   onSaveLessonRange,
   onImportYesterdayTasks,
   onRequestStartTimer,
+  onSendRoutineToToday,
+  onSnoozeRoutineItem,
+  onNavigateToRoutine,
 }) {
   const today = getKstToday();
   const [selectedDate, setSelectedDate] = useState(today);
   const [subjectFilter, setSubjectFilter] = useState('all');
+  const [routinePanelExpanded, setRoutinePanelExpanded] = useState(true);
 
   // 빠른 할 일 등록 폼 상태
   const [taskMode, setTaskMode] = useState('free'); // 'free' | 'lesson' | 'textbook'
@@ -122,6 +131,11 @@ export default function TodayTasksView({
   const [rangePromptTask, setRangePromptTask] = useState(null);
   const [rangeInputText, setRangeInputText] = useState('');
 
+  const subjectMap = useMemo(
+    () => new Map(state.subjects.map((s) => [s.id, s])),
+    [state.subjects]
+  );
+
   const courseMap = useMemo(
     () => new Map(state.courses.map((c) => [c.id, c])),
     [state.courses]
@@ -130,6 +144,26 @@ export default function TodayTasksView({
   const textbookMap = useMemo(
     () => new Map(state.textbooks.map((tb) => [tb.id, tb])),
     [state.textbooks]
+  );
+
+  // 선택한 날짜의 복습 루틴 추천 계산
+  const routineRecs = useMemo(
+    () => computeDailyRoutineRecommendations(state, selectedDate),
+    [state, selectedDate]
+  );
+
+  const allRoutineDueItems = useMemo(() => {
+    if (routineRecs.isPaused) return [];
+    return [
+      ...routineRecs.shortTermDue,
+      ...routineRecs.dailyHabits.filter((d) => !d.completed),
+      ...routineRecs.longTermDue,
+    ];
+  }, [routineRecs]);
+
+  const unaddedRoutineItems = useMemo(
+    () => allRoutineDueItems.filter((item) => !item.alreadyInTodayTasks),
+    [allRoutineDueItems]
   );
 
   const subjectInstructors = useMemo(
@@ -505,8 +539,10 @@ export default function TodayTasksView({
         courseId: currentFormCourse.id,
         lessonId: les.id,
         mathTrack: currentFormCourse.hasSeparateProbTrack ? selectedMathTrack : '',
-        studyType: '수업',
-        title: `[수업] ${getCourseDisplayLabel(currentFormCourse)}${trackLabel} ${les.number}${u}${
+        studyType: currentFormCourse.deliveryType === 'online' ? '인강' : '수업',
+        title: `[${currentFormCourse.deliveryType === 'online' ? '인강' : '수업'}] ${getCourseDisplayLabel(
+          currentFormCourse
+        )}${trackLabel} ${les.number}${u}${
           les.title ? ` · ${les.title}` : ''
         }${rangePart}`,
       });
@@ -625,6 +661,13 @@ export default function TodayTasksView({
     setRangeInputText('');
   };
 
+  const handleAddAllRoutineRecs = () => {
+    if (!onSendRoutineToToday) return;
+    for (const item of unaddedRoutineItems) {
+      onSendRoutineToToday(item, selectedDate);
+    }
+  };
+
   return (
     <div className="space-y-4 text-black">
       {/* 상단 날짜 네비게이션 */}
@@ -732,6 +775,143 @@ export default function TodayTasksView({
           </div>
         </div>
       </div>
+
+      {/* 복습 루틴 오늘 추천 패널 (활성 루틴이 있고 추천 항목이 있을 때 표시) */}
+      {!routineRecs.isPaused && allRoutineDueItems.length > 0 && (
+        <section className="rounded-2xl border border-slate-300 bg-white overflow-hidden shadow-2xs">
+          <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2 bg-slate-50/80 border-b border-slate-200">
+            <button
+              type="button"
+              onClick={() => setRoutinePanelExpanded((v) => !v)}
+              className="inline-flex items-center gap-2 text-xs font-black text-black"
+            >
+              <Repeat className="w-4 h-4" />
+              <span>오늘의 복습 루틴 추천</span>
+              <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white font-mono text-[10.5px]">
+                {unaddedRoutineItems.length > 0
+                  ? `${unaddedRoutineItems.length}개 미추가`
+                  : `${allRoutineDueItems.length}개 모두 반영됨`}
+              </span>
+              {routinePanelExpanded ? (
+                <ChevronUp className="w-3.5 h-3.5 text-black/60" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-black/60" />
+              )}
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              {unaddedRoutineItems.length > 0 && onSendRoutineToToday && (
+                <button
+                  type="button"
+                  onClick={handleAddAllRoutineRecs}
+                  className="h-7 px-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold inline-flex items-center gap-1"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>일괄 추가 ({unaddedRoutineItems.length})</span>
+                </button>
+              )}
+              {onNavigateToRoutine && (
+                <button
+                  type="button"
+                  onClick={onNavigateToRoutine}
+                  className="h-7 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-black"
+                >
+                  루틴 관리
+                </button>
+              )}
+            </div>
+          </div>
+
+          {routinePanelExpanded && (
+            <div className="divide-y divide-slate-200">
+              {allRoutineDueItems.slice(0, 6).map((item) => {
+                const sub = subjectMap.get(item.subjectId);
+                return (
+                  <div
+                    key={item.recId}
+                    className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {sub && (
+                        <span
+                          className="w-2 h-2 rounded-full shrink-0"
+                          style={{ backgroundColor: sub.color }}
+                        />
+                      )}
+                      {item.category === 'long_term' ? (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold shrink-0">
+                          장기{item.longTermLevel}차
+                        </span>
+                      ) : item.category === 'daily' ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold shrink-0">
+                          매일
+                        </span>
+                      ) : item.overdueDays > 0 ? (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold font-mono shrink-0">
+                          +{item.overdueDays}일
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-black text-[10px] font-bold shrink-0">
+                          예정
+                        </span>
+                      )}
+                      <span className="font-semibold text-black truncate">
+                        {item.title}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {item.alreadyInTodayTasks ? (
+                        <span className="h-7 px-2 rounded-lg bg-slate-100 text-[10.5px] font-bold text-black/55 inline-flex items-center gap-1">
+                          <Check className="w-3 h-3" />
+                          <span>추가됨</span>
+                        </span>
+                      ) : (
+                        onSendRoutineToToday && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSendRoutineToToday(item, selectedDate)
+                            }
+                            className="h-7 px-2.5 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 text-[11px] font-bold text-black inline-flex items-center gap-1"
+                          >
+                            <Plus className="w-3 h-3" />
+                            <span>할 일</span>
+                          </button>
+                        )
+                      )}
+                      {item.category !== 'daily' &&
+                        !item.alreadyInTodayTasks &&
+                        onSnoozeRoutineItem && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onSnoozeRoutineItem(item, 1, selectedDate)
+                            }
+                            className="h-7 px-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[10.5px] font-semibold text-black/70"
+                          >
+                            내일로
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                );
+              })}
+              {allRoutineDueItems.length > 6 && onNavigateToRoutine && (
+                <div className="px-4 py-2 text-center bg-slate-50/50">
+                  <button
+                    type="button"
+                    onClick={onNavigateToRoutine}
+                    className="text-[11px] font-bold text-black/70 hover:text-black"
+                  >
+                    + 외 {allRoutineDueItems.length - 6}개 추천 더 보기
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 빠른 할 일 추가 패널 */}
       <form
@@ -1223,6 +1403,11 @@ export default function TodayTasksView({
                       {task.studyType && (
                         <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-300 text-[10.5px] font-bold text-black">
                           {task.studyType}
+                        </span>
+                      )}
+                      {task.routineRecId && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-700 text-[10px] font-bold">
+                          루틴
                         </span>
                       )}
                     </div>

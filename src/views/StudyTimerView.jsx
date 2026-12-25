@@ -1,388 +1,477 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Play,
   Pause,
   Square,
-  X,
-  Plus,
+  CheckCircle2,
+  RotateCcw,
   Clock,
+  Plus,
   Trash2,
+  ChevronLeft,
+  ChevronRight,
+  Timer,
 } from 'lucide-react';
 import {
   STUDY_TYPES,
+  STUDY_DAY_CUTOFF_HOUR,
   getKstToday,
+  addDaysKst,
   formatHMS,
   formatDurationShort,
+  formatMinShort,
   safePct,
 } from '../utils/constants';
+import { getDateMaxNetStudySec } from '../utils/progressEngine';
 
 export default function StudyTimerView({
   state,
   activeTimer,
-  elapsedSec,
+  elapsedSec = 0,
   onStartTimer,
-  onTogglePauseTimer,
-  onSaveFinishTimer,
+  onPauseTimer,
+  onResumeTimer,
+  onStopAndSaveTimer,
   onDiscardTimer,
   onAddManualSession,
   onDeleteSession,
 }) {
   const today = getKstToday();
+  const [selectedDate, setSelectedDate] = useState(today);
 
-  // 타이머 시작 설정 폼
-  const [subjectId, setSubjectId] = useState(() => state.subjects[0]?.id || 'sub_math');
-  const [studyType, setStudyType] = useState(STUDY_TYPES[3] || '자유');
-  const [linkedTaskId, setLinkedTaskId] = useState('');
-  const [title, setTitle] = useState('');
-  const [finishMemo, setFinishMemo] = useState('');
+  // 새 타이머 시작 폼 상태
+  const [formSubjectId, setFormSubjectId] = useState(
+    () => state.subjects?.[0]?.id || 'sub_math'
+  );
+  const [formStudyType, setFormStudyType] = useState('복습');
+  const [selectedTaskId, setSelectedTaskId] = useState('');
+  const [customTitle, setCustomTitle] = useState('');
 
-  // 수동 기록 폼 토글 & 입력값
+  // 수동 기록 추가 폼 상태
   const [showManualForm, setShowManualForm] = useState(false);
-  const [manualDate, setManualDate] = useState(today);
-  const [manualSubjectId, setManualSubjectId] = useState(() => state.subjects[0]?.id || 'sub_math');
-  const [manualStudyType, setManualStudyType] = useState(STUDY_TYPES[3] || '자유');
+  const [manualSubjectId, setManualSubjectId] = useState(
+    () => state.subjects?.[0]?.id || 'sub_math'
+  );
+  const [manualStudyType, setManualStudyType] = useState('복습');
   const [manualTitle, setManualTitle] = useState('');
-  const [manualHours, setManualHours] = useState('1');
-  const [manualMinutes, setManualMinutes] = useState('0');
-  const [manualMemo, setManualMemo] = useState('');
+  const [manualHours, setManualHours] = useState('');
+  const [manualMinutes, setManualMinutes] = useState('30');
+  const [toastMsg, setToastMsg] = useState('');
 
-  // 기록 조회 날짜
-  const [logDate, setLogDate] = useState(today);
+  const showToast = (msg) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(''), 2200);
+  };
 
-  useEffect(() => {
-    if (!state.subjects.some((s) => s.id === subjectId) && state.subjects[0]) {
-      setSubjectId(state.subjects[0].id);
-    }
-    if (!state.subjects.some((s) => s.id === manualSubjectId) && state.subjects[0]) {
-      setManualSubjectId(state.subjects[0].id);
-    }
-  }, [state.subjects, subjectId, manualSubjectId]);
-
-  const todayTodoTasks = useMemo(
-    () => state.studyTasks.filter((t) => t.date === today && !t.completed),
-    [state.studyTasks, today]
+  const subjectMap = useMemo(
+    () => new Map((state.subjects || []).map((s) => [s.id, s])),
+    [state.subjects]
   );
 
-  const handleSelectTodoTask = (taskId) => {
-    setLinkedTaskId(taskId);
-    if (!taskId) return;
-    const found = todayTodoTasks.find((t) => t.id === taskId);
-    if (found) {
-      setSubjectId(found.subjectId);
-      setTitle(found.title);
-      if (found.studyType && STUDY_TYPES.includes(found.studyType)) {
-        setStudyType(found.studyType);
+  // 오늘의 미완료 할 일 중 선택한 과목 목록 (현강 수업 제외)
+  const courseMap = useMemo(
+    () => new Map((state.courses || []).map((c) => [c.id, c])),
+    [state.courses]
+  );
+
+  const todayCandidateTasks = useMemo(() => {
+    return (state.studyTasks || []).filter((t) => {
+      if (t.date !== today || t.completed) return false;
+      if (t.subjectId !== formSubjectId) return false;
+      if (t.studyType === '수업' && t.courseId && t.lessonId) {
+        const crs = courseMap.get(t.courseId);
+        if (crs && crs.deliveryType !== 'online') return false;
       }
+      return true;
+    });
+  }, [state.studyTasks, today, formSubjectId, courseMap]);
+
+  useEffect(() => {
+    if (selectedTaskId) {
+      const exists = todayCandidateTasks.some((t) => t.id === selectedTaskId);
+      if (!exists) setSelectedTaskId('');
+    }
+  }, [todayCandidateTasks, selectedTaskId]);
+
+  const handleSelectQuickTask = (taskId) => {
+    setSelectedTaskId(taskId);
+    const picked = todayCandidateTasks.find((t) => t.id === taskId);
+    if (picked) {
+      setCustomTitle(picked.title);
+      if (picked.studyType) setFormStudyType(picked.studyType);
     }
   };
 
-  const handleStart = (e) => {
+  const handleStartNewTimer = (e) => {
     e.preventDefault();
-    const sub = state.subjects.find((s) => s.id === subjectId);
-    const finalTitle = title.trim() || `${sub ? sub.name : '과목'} ${studyType}`;
+    const pickedTask = todayCandidateTasks.find((t) => t.id === selectedTaskId);
+    const sub = subjectMap.get(formSubjectId);
+    const title =
+      customTitle.trim() ||
+      pickedTask?.title ||
+      `${sub?.name || '자유'} ${formStudyType}`;
+
     onStartTimer({
-      subjectId,
-      taskId: linkedTaskId || '',
-      title: finalTitle,
-      studyType,
+      subjectId: formSubjectId,
+      taskId: pickedTask?.id || '',
+      title,
+      studyType: formStudyType,
+      stayOnPage: true,
     });
-    setFinishMemo('');
   };
 
-  const handleFinish = () => {
-    onSaveFinishTimer(finishMemo.trim());
-    setFinishMemo('');
-    setLinkedTaskId('');
-    setTitle('');
-    setLogDate(getKstToday());
-  };
-
-  const handleManualSubmit = (e) => {
+  const handleSubmitManualSession = (e) => {
     e.preventDefault();
     const h = Math.max(0, parseInt(manualHours, 10) || 0);
     const m = Math.max(0, parseInt(manualMinutes, 10) || 0);
     const totalSec = h * 3600 + m * 60;
     if (totalSec <= 0) return;
 
-    const sub = state.subjects.find((s) => s.id === manualSubjectId);
-    const finalTitle = manualTitle.trim() || `${sub ? sub.name : '과목'} ${manualStudyType}`;
-
+    const sub = subjectMap.get(manualSubjectId);
     onAddManualSession({
-      date: manualDate || today,
+      date: selectedDate,
       subjectId: manualSubjectId,
-      taskId: '',
-      title: finalTitle,
       studyType: manualStudyType,
+      title: manualTitle.trim() || `${sub?.name || '학습'} ${manualStudyType} (수동 기록)`,
       durationSec: totalSec,
-      source: 'manual',
-      startedAt: '',
-      endedAt: '',
-      memo: manualMemo.trim(),
     });
-
     setManualTitle('');
-    setManualMemo('');
+    setManualHours('');
+    setManualMinutes('30');
     setShowManualForm(false);
-    setLogDate(manualDate || today);
+    showToast('수동 학습 기록을 추가했습니다.');
   };
 
-  // 선택한 날짜의 세션 & 과목별 집계
-  const dateSessions = useMemo(
-    () => state.studySessions.filter((s) => s.date === logDate),
-    [state.studySessions, logDate]
-  );
+  // 선택한 날짜의 세션 목록
+  const dateSessions = useMemo(() => {
+    return (state.studySessions || [])
+      .filter((s) => s.date === selectedDate)
+      .slice()
+      .reverse();
+  }, [state.studySessions, selectedDate]);
 
-  const totalDateSec = useMemo(
-    () => dateSessions.reduce((acc, s) => acc + (s.durationSec || 0), 0),
-    [dateSessions]
-  );
+  // 선택한 날짜의 3분할 공부시간 및 과목별 합계
+  const dateSummary = useMemo(() => {
+    const taskMap = new Map((state.studyTasks || []).map((t) => [t.id, t]));
+    let classSec = 0;
+    let netSec = 0;
+    const bySubject = new Map();
 
-  const subjectBreakdown = useMemo(() => {
-    const map = {};
     for (const s of dateSessions) {
-      map[s.subjectId] = (map[s.subjectId] || 0) + (s.durationSec || 0);
+      const dur = Number(s.durationSec) || 0;
+      const effectiveType =
+        s.studyType || (s.taskId ? taskMap.get(s.taskId)?.studyType : '') || '';
+      if (effectiveType === '수업' || effectiveType === '인강') {
+        classSec += dur;
+      } else {
+        netSec += dur;
+      }
+      if (s.subjectId) {
+        bySubject.set(s.subjectId, (bySubject.get(s.subjectId) || 0) + dur);
+      }
     }
-    return state.subjects
+
+    const totalSec = classSec + netSec;
+    const maxNetSec = getDateMaxNetStudySec(state, selectedDate);
+    const netPct = Math.round(safePct(netSec, maxNetSec));
+
+    const subjectRows = (state.subjects || [])
       .map((sub) => ({
         subject: sub,
-        sec: map[sub.id] || 0,
-        pct: Math.round(safePct(map[sub.id] || 0, totalDateSec)),
+        sec: bySubject.get(sub.id) || 0,
       }))
-      .filter((item) => item.sec > 0)
+      .filter((row) => row.sec > 0)
       .sort((a, b) => b.sec - a.sec);
-  }, [state.subjects, dateSessions, totalDateSec]);
 
-  const activeSubject = activeTimer
-    ? state.subjects.find((s) => s.id === activeTimer.subjectId)
+    return {
+      classSec,
+      netSec,
+      totalSec,
+      maxNetSec,
+      netPct,
+      subjectRows,
+    };
+  }, [state, dateSessions, selectedDate]);
+
+  const activeSubject = activeTimer ? subjectMap.get(activeTimer.subjectId) : null;
+  const linkedActiveTask = activeTimer?.taskId
+    ? (state.studyTasks || []).find((t) => t.id === activeTimer.taskId) || null
     : null;
 
   return (
-    <div className="space-y-4">
-      {/* 상단 헤더 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-lg font-bold text-slate-900">공부 시간 타이머</h1>
-        <button
-          type="button"
-          onClick={() => setShowManualForm((v) => !v)}
-          className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-        >
-          <Plus className="w-3.5 h-3.5 text-blue-600" />
-          <span>{showManualForm ? '수동 입력 닫기' : '공부 시간 수동 추가'}</span>
-        </button>
-      </div>
+    <div className="space-y-4 text-black">
+      {toastMsg && (
+        <div className="rounded-xl bg-slate-900 text-white px-3.5 py-2.5 text-xs font-semibold">
+          {toastMsg}
+        </div>
+      )}
 
-      {/* 메인 타이머 패널 */}
-      {activeTimer ? (
-        <section className="rounded-2xl border border-slate-800 bg-slate-900 text-white p-5 sm:p-6 space-y-5 shadow-md">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span
-                className={`w-2.5 h-2.5 rounded-full ${
-                  activeTimer.isRunning ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'
-                }`}
-              />
-              <span className="text-xs font-semibold text-slate-300">
-                {activeTimer.isRunning ? '집중 측정 중' : '일시정지됨'}
-              </span>
+      {/* 메인 타이머 카드 */}
+      <section className="rounded-2xl border border-black bg-white p-5 space-y-4 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Timer className="w-4 h-4 text-black" />
+            <h2 className="text-sm font-black text-black">실시간 공부 타이머</h2>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-200 font-mono text-[11px] font-semibold text-black/75">
+            학습일 기준(0{STUDY_DAY_CUTOFF_HOUR}:00 마감): {today}
+          </span>
+        </div>
+
+        {activeTimer ? (
+          <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-5 flex flex-col items-center text-center space-y-4">
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
               {activeSubject && (
-                <span className="px-2.5 py-0.5 rounded-full bg-slate-800 text-xs font-semibold text-white">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-xs font-bold text-black">
+                  <span
+                    className="w-2 h-2 rounded-full"
+                    style={{ backgroundColor: activeSubject.color }}
+                  />
                   {activeSubject.name}
                 </span>
               )}
               {activeTimer.studyType && (
-                <span className="px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 text-[11px] font-semibold">
+                <span className="px-2.5 py-1 rounded-lg bg-slate-900 text-white text-xs font-bold">
                   {activeTimer.studyType}
                 </span>
               )}
-            </div>
-            {activeTimer.startedAt && (
-              <span className="font-mono text-xs text-slate-400">
-                시작 {activeTimer.startedAt}
+              <span
+                className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
+                  activeTimer.isRunning
+                    ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                    : 'bg-amber-100 text-amber-800 border border-amber-200'
+                }`}
+              >
+                {activeTimer.isRunning ? '측정 중' : '일시정지'}
               </span>
-            )}
-          </div>
+            </div>
 
-          <div className="text-center py-2 space-y-2">
-            <div className="font-mono text-4xl sm:text-5xl font-bold tracking-wider text-emerald-300">
+            <div className="text-sm font-bold text-black max-w-xl break-words">
+              {activeTimer.title}
+            </div>
+
+            <div className="font-mono text-5xl sm:text-6xl font-black tracking-tight text-black tabular-nums">
               {formatHMS(elapsedSec)}
             </div>
-            <div className="text-sm font-medium text-slate-200">{activeTimer.title}</div>
-          </div>
 
-          <div className="max-w-md mx-auto">
-            <input
-              type="text"
-              placeholder="학습 완료 메모 (선택 · 예: 3단원 기출 20문항 완료)"
-              value={finishMemo}
-              onChange={(e) => setFinishMemo(e.target.value)}
-              className="w-full h-9 px-3 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white placeholder:text-slate-400 focus:outline-none focus:border-emerald-400"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-center gap-2.5">
-            <button
-              type="button"
-              onClick={onTogglePauseTimer}
-              className="h-10 px-5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold inline-flex items-center gap-1.5"
-            >
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               {activeTimer.isRunning ? (
-                <>
-                  <Pause className="w-4 h-4 text-amber-300" />
+                <button
+                  type="button"
+                  onClick={onPauseTimer}
+                  className="h-10 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold text-black inline-flex items-center gap-1.5"
+                >
+                  <Pause className="w-4 h-4" />
                   <span>일시정지</span>
-                </>
+                </button>
               ) : (
-                <>
-                  <Play className="w-4 h-4 text-emerald-300" />
+                <button
+                  type="button"
+                  onClick={onResumeTimer}
+                  className="h-10 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <Play className="w-4 h-4" />
                   <span>이어서 측정</span>
-                </>
+                </button>
               )}
-            </button>
 
-            <button
-              type="button"
-              onClick={handleFinish}
-              className="h-10 px-5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold inline-flex items-center gap-1.5 shadow-sm"
-            >
-              <Square className="w-3.5 h-3.5" />
-              <span>기록 저장 후 종료</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onStopAndSaveTimer({ markTaskCompleted: false });
+                  showToast('학습 시간을 저장했습니다.');
+                }}
+                className="h-10 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Square className="w-3.5 h-3.5" />
+                <span>저장 후 종료</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={onDiscardTimer}
-              className="h-10 px-3.5 rounded-xl border border-slate-700 text-slate-400 hover:text-rose-300 hover:border-rose-400/50 text-xs font-medium inline-flex items-center gap-1"
-            >
-              <X className="w-3.5 h-3.5" />
-              <span>취소</span>
-            </button>
+              {linkedActiveTask && !linkedActiveTask.completed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStopAndSaveTimer({ markTaskCompleted: true });
+                    showToast('학습 시간을 저장하고 할 일을 완료 처리했습니다.');
+                  }}
+                  className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>저장 + 할 일 완료</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    elapsedSec < 30 ||
+                    window.confirm('현재 측정 중인 기록을 저장하지 않고 취소할까요?')
+                  ) {
+                    onDiscardTimer();
+                    showToast('타이머 측정을 취소했습니다.');
+                  }
+                }}
+                className="h-10 px-3.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold inline-flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>취소</span>
+              </button>
+            </div>
           </div>
-        </section>
-      ) : (
-        <form
-          onSubmit={handleStart}
-          className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-3.5 shadow-2xs"
-        >
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Clock className="w-4 h-4 text-blue-600" />
-              <h2 className="text-sm font-bold text-slate-900">새 타이머 시작</h2>
-            </div>
-            <span className="font-mono text-xs text-slate-400">00:00:00</span>
-          </div>
-
-          {todayTodoTasks.length > 0 && (
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                오늘의 미완료 할 일에서 불러오기 (선택)
-              </label>
-              <select
-                value={linkedTaskId}
-                onChange={(e) => handleSelectTodoTask(e.target.value)}
-                className="w-full h-9 px-3 rounded-xl border border-blue-200 bg-blue-50/50 text-xs font-medium text-slate-800"
-              >
-                <option value="">직접 입력하기</option>
-                {todayTodoTasks.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 text-xs">
-            <div className="sm:col-span-3">
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">과목</label>
-              <select
-                value={subjectId}
-                onChange={(e) => setSubjectId(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white font-semibold text-slate-800"
-              >
-                {state.subjects.map((sub) => (
-                  <option key={sub.id} value={sub.id}>
-                    {sub.name}
-                  </option>
-                ))}
-              </select>
+        ) : (
+          <form onSubmit={handleStartNewTimer} className="space-y-3">
+            {/* 과목 선택 칩 */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(state.subjects || []).map((sub) => {
+                const active = sub.id === formSubjectId;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setFormSubjectId(sub.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                      active
+                        ? 'border-black bg-slate-900 text-white'
+                        : 'border-slate-300 bg-white text-black hover:bg-slate-50'
+                    }`}
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{ backgroundColor: sub.color }}
+                    />
+                    <span>{sub.name}</span>
+                  </button>
+                );
+              })}
             </div>
 
-            <div className="sm:col-span-3">
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">학습 유형</label>
-              <select
-                value={studyType}
-                onChange={(e) => setStudyType(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white font-semibold text-slate-800"
-              >
-                {STUDY_TYPES.map((st) => (
-                  <option key={st} value={st}>
-                    {st}
-                  </option>
-                ))}
-              </select>
-            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+              <div className="sm:col-span-2">
+                <select
+                  value={formStudyType}
+                  onChange={(e) => setFormStudyType(e.target.value)}
+                  className="w-full h-10 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-black"
+                >
+                  {STUDY_TYPES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div className="sm:col-span-6">
-              <label className="block text-[11px] font-semibold text-slate-500 mb-1">
-                공부 내용 (비워두면 과목·유형으로 자동 입력)
-              </label>
-              <div className="flex gap-2">
+              <div className="sm:col-span-4">
+                <select
+                  value={selectedTaskId}
+                  onChange={(e) => handleSelectQuickTask(e.target.value)}
+                  className="w-full h-10 px-2.5 rounded-xl border border-slate-300 bg-white text-xs text-black"
+                >
+                  <option value="">오늘의 할 일 연동 (선택)</option>
+                  {todayCandidateTasks.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.title}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="sm:col-span-4">
                 <input
                   type="text"
-                  placeholder="예: 미적분Ⅰ 기출 오답 정리"
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  className="flex-1 h-9 px-3 rounded-xl border border-slate-200 text-xs"
+                  placeholder="학습 내용 입력 (비우면 자동 입력)"
+                  value={customTitle}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-300 text-xs text-black"
                 />
+              </div>
+
+              <div className="sm:col-span-2">
                 <button
                   type="submit"
-                  className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold inline-flex items-center gap-1.5 shrink-0"
+                  className="w-full h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
                 >
                   <Play className="w-3.5 h-3.5" />
-                  <span>측정 시작</span>
+                  <span>시작</span>
                 </button>
               </div>
             </div>
-          </div>
-        </form>
-      )}
+          </form>
+        )}
+      </section>
 
-      {/* 수동 공부 시간 입력 패널 */}
+      {/* 날짜 선택 + 수동 기록 추가 버튼 */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setSelectedDate((d) => addDaysKst(d, -1))}
+            className="p-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-black"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={(e) => e.target.value && setSelectedDate(e.target.value)}
+            className="h-9 px-3 rounded-xl border border-slate-300 bg-white font-mono text-xs font-bold text-black"
+          />
+          <button
+            type="button"
+            onClick={() => setSelectedDate((d) => addDaysKst(d, 1))}
+            className="p-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-black"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+          {selectedDate !== today && (
+            <button
+              type="button"
+              onClick={() => setSelectedDate(today)}
+              className="h-9 px-3 rounded-xl bg-slate-900 text-white text-xs font-semibold"
+            >
+              오늘
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowManualForm((v) => !v)}
+          className="h-9 px-3.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold inline-flex items-center gap-1.5 text-black"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>{showManualForm ? '수동 입력 닫기' : '수동 공부 기록 추가'}</span>
+        </button>
+      </div>
+
+      {/* 수동 기록 추가 폼 */}
       {showManualForm && (
         <form
-          onSubmit={handleManualSubmit}
-          className="rounded-2xl border border-blue-200 bg-blue-50/40 p-4 space-y-3 text-xs"
+          onSubmit={handleSubmitManualSession}
+          className="rounded-2xl border border-slate-300 bg-white p-4 space-y-3 text-xs"
         >
-          <div className="font-bold text-slate-900">공부 시간 수동 추가</div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">날짜</label>
-              <input
-                type="date"
-                value={manualDate}
-                onChange={(e) => setManualDate(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white font-mono"
-              />
-            </div>
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">과목</label>
+          <div className="font-black text-black">
+            수동 학습 시간 기록 ({selectedDate})
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+            <div className="sm:col-span-2">
               <select
                 value={manualSubjectId}
                 onChange={(e) => setManualSubjectId(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white font-semibold"
+                className="w-full h-9 px-2.5 rounded-xl border border-slate-300 bg-white font-semibold text-black"
               >
-                {state.subjects.map((s) => (
+                {(state.subjects || []).map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
                   </option>
                 ))}
               </select>
             </div>
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">학습 유형</label>
+            <div className="sm:col-span-2">
               <select
                 value={manualStudyType}
                 onChange={(e) => setManualStudyType(e.target.value)}
-                className="w-full h-9 px-2.5 rounded-xl border border-slate-200 bg-white font-semibold"
+                className="w-full h-9 px-2.5 rounded-xl border border-slate-300 bg-white font-semibold text-black"
               >
                 {STUDY_TYPES.map((st) => (
                   <option key={st} value={st}>
@@ -391,180 +480,181 @@ export default function StudyTimerView({
                 ))}
               </select>
             </div>
-            <div>
-              <label className="block text-[11px] text-slate-500 mb-1">공부 시간 (시간 / 분)</label>
-              <div className="flex items-center gap-1">
-                <input
-                  type="number"
-                  min="0"
-                  max="23"
-                  value={manualHours}
-                  onChange={(e) => setManualHours(e.target.value)}
-                  className="w-full h-9 px-2 rounded-xl border border-slate-200 bg-white font-mono text-center"
-                />
-                <span className="text-slate-500 shrink-0">h</span>
-                <input
-                  type="number"
-                  min="0"
-                  max="59"
-                  value={manualMinutes}
-                  onChange={(e) => setManualMinutes(e.target.value)}
-                  className="w-full h-9 px-2 rounded-xl border border-slate-200 bg-white font-mono text-center"
-                />
-                <span className="text-slate-500 shrink-0">m</span>
-              </div>
+            <div className="sm:col-span-4">
+              <input
+                type="text"
+                placeholder="학습 내용 (선택)"
+                value={manualTitle}
+                onChange={(e) => setManualTitle(e.target.value)}
+                className="w-full h-9 px-3 rounded-xl border border-slate-300 text-black"
+              />
             </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            <input
-              type="text"
-              placeholder="공부 내용 (예: 학원 현강 수강)"
-              value={manualTitle}
-              onChange={(e) => setManualTitle(e.target.value)}
-              className="flex-1 min-w-[180px] h-9 px-3 rounded-xl border border-slate-200 bg-white"
-            />
-            <input
-              type="text"
-              placeholder="메모 (선택)"
-              value={manualMemo}
-              onChange={(e) => setManualMemo(e.target.value)}
-              className="flex-1 min-w-[150px] h-9 px-3 rounded-xl border border-slate-200 bg-white"
-            />
-            <button
-              type="submit"
-              className="h-9 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-semibold shrink-0"
-            >
-              기록 저장
-            </button>
+            <div className="sm:col-span-3 flex items-center gap-1.5">
+              <input
+                type="number"
+                min="0"
+                max="20"
+                placeholder="0"
+                value={manualHours}
+                onChange={(e) => setManualHours(e.target.value)}
+                className="w-14 h-9 px-2 rounded-xl border border-slate-300 font-mono text-center text-black"
+              />
+              <span className="text-black/70">시간</span>
+              <input
+                type="number"
+                min="0"
+                max="59"
+                placeholder="30"
+                value={manualMinutes}
+                onChange={(e) => setManualMinutes(e.target.value)}
+                className="w-14 h-9 px-2 rounded-xl border border-slate-300 font-mono text-center text-black"
+              />
+              <span className="text-black/70">분</span>
+            </div>
+            <div className="sm:col-span-1">
+              <button
+                type="submit"
+                className="w-full h-9 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold"
+              >
+                저장
+              </button>
+            </div>
           </div>
         </form>
       )}
 
-      {/* 날짜별 공부 기록 및 과목별 합계 */}
-      <section className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <h2 className="text-sm font-bold text-slate-900">공부 기록 내역</h2>
-            <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-xs font-bold">
-              총 {formatDurationShort(totalDateSec)}
-            </span>
+      {/* 선택 날짜 공부시간 3분할 요약 + 과목별 비중 */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        <div className="lg:col-span-7 rounded-2xl border border-black bg-white overflow-hidden grid grid-cols-2">
+          <div className="border-r border-black flex flex-col divide-y divide-black">
+            <div className="px-4 py-3 flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-black">수업시간</span>
+              <span className="font-mono text-sm font-bold text-black">
+                {formatDurationShort(dateSummary.classSec)}
+              </span>
+            </div>
+            <div className="px-4 py-3 flex flex-wrap items-baseline justify-between gap-1.5">
+              <span className="text-xs font-bold text-black">순공시간</span>
+              <div className="flex items-baseline gap-1">
+                <span className="font-mono text-sm font-bold text-black">
+                  {formatDurationShort(dateSummary.netSec)} /{' '}
+                  {dateSummary.maxNetSec > 0
+                    ? formatMinShort(Math.floor(dateSummary.maxNetSec / 60))
+                    : '0분'}
+                </span>
+                <span className="font-mono text-[11px] font-bold text-blue-600">
+                  ({dateSummary.netPct}%)
+                </span>
+              </div>
+            </div>
           </div>
-
-          <div className="flex items-center gap-1.5">
-            <input
-              type="date"
-              value={logDate}
-              onChange={(e) => e.target.value && setLogDate(e.target.value)}
-              className="h-8 px-2.5 rounded-xl border border-slate-200 font-mono text-xs text-slate-800"
-            />
-            {logDate !== today && (
-              <button
-                type="button"
-                onClick={() => setLogDate(today)}
-                className="h-8 px-2.5 rounded-xl bg-blue-50 text-blue-700 text-[11px] font-semibold"
-              >
-                오늘
-              </button>
-            )}
+          <div className="px-4 py-3 flex flex-col items-center justify-center text-center bg-slate-50/40">
+            <span className="text-xs font-bold text-black">총 공부시간</span>
+            <span className="font-mono text-xl font-black text-black mt-1">
+              {formatDurationShort(dateSummary.totalSec)}
+            </span>
           </div>
         </div>
 
-        {/* 과목별 비중 바 */}
-        {subjectBreakdown.length > 0 && (
-          <div className="space-y-2 rounded-xl bg-slate-50 border border-slate-200 p-3">
-            <div className="h-2.5 w-full rounded-full bg-slate-200 overflow-hidden flex">
-              {subjectBreakdown.map(({ subject, pct }) => (
-                <div
-                  key={subject.id}
-                  style={{ width: `${pct}%`, backgroundColor: subject.color }}
-                  className="h-full transition-all"
-                  title={`${subject.name}: ${pct}%`}
-                />
-              ))}
-            </div>
-            <div className="flex flex-wrap gap-2 text-[11px]">
-              {subjectBreakdown.map(({ subject, sec, pct }) => (
-                <span
-                  key={subject.id}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700"
-                >
-                  <span
-                    className="w-2 h-2 rounded-full"
-                    style={{ backgroundColor: subject.color }}
-                  />
-                  <span className="font-semibold">{subject.name}</span>
-                  <span className="font-mono text-slate-500">
-                    {formatDurationShort(sec)} ({pct}%)
-                  </span>
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* 세션 목록 */}
-        <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden">
-          {dateSessions.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-400">
-              {logDate}에 기록된 공부 시간이 없습니다.
+        <div className="lg:col-span-5 rounded-2xl border border-slate-300 bg-white p-4 space-y-2">
+          <div className="text-xs font-black text-black">과목별 누적 시간</div>
+          {dateSummary.subjectRows.length === 0 ? (
+            <div className="text-xs text-black/50 py-2">
+              해당 날짜의 측정 기록이 없습니다.
             </div>
           ) : (
-            dateSessions.map((sess) => {
-              const sub = state.subjects.find((s) => s.id === sess.subjectId);
+            <div className="space-y-2">
+              {dateSummary.subjectRows.map(({ subject, sec }) => {
+                const pct = Math.round(safePct(sec, dateSummary.totalSec));
+                return (
+                  <div key={subject.id} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="inline-flex items-center gap-1.5 font-bold">
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: subject.color }}
+                        />
+                        {subject.name}
+                      </span>
+                      <span className="font-mono font-semibold text-black/80">
+                        {formatDurationShort(sec)} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${pct}%`,
+                          backgroundColor: subject.color,
+                        }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 선택 날짜 측정 기록 리스트 */}
+      <section className="rounded-2xl border border-slate-300 bg-white overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50/60">
+          <div className="flex items-center gap-1.5 text-xs font-black text-black">
+            <Clock className="w-3.5 h-3.5" />
+            <span>
+              {selectedDate} 학습 세션 기록 ({dateSessions.length}건)
+            </span>
+          </div>
+        </div>
+
+        {dateSessions.length === 0 ? (
+          <div className="p-8 text-center text-xs text-black/55">
+            기록된 학습 세션이 없습니다.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200">
+            {dateSessions.map((ses) => {
+              const sub = subjectMap.get(ses.subjectId);
               return (
                 <div
-                  key={sess.id}
-                  className="px-3.5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50"
+                  key={ses.id}
+                  className="px-4 py-3 flex items-center justify-between gap-3 text-xs"
                 >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {sub && (
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-[11px] font-semibold text-slate-700">
-                          <span
-                            className="w-1.5 h-1.5 rounded-full"
-                            style={{ backgroundColor: sub.color }}
-                          />
-                          {sub.name}
-                        </span>
-                      )}
-                      {sess.studyType && (
-                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10.5px] font-semibold">
-                          {sess.studyType}
-                        </span>
-                      )}
-                      <span
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                          sess.source === 'manual'
-                            ? 'bg-amber-50 text-amber-700'
-                            : 'bg-emerald-50 text-emerald-700'
-                        }`}
-                      >
-                        {sess.source === 'manual' ? '수동입력' : '타이머'}
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    {sub && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-[11px] font-bold text-black shrink-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: sub.color }}
+                        />
+                        {sub.name}
                       </span>
-                      <span className="text-xs font-bold text-slate-900 truncate">
-                        {sess.title}
+                    )}
+                    {ses.studyType && (
+                      <span className="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200 text-[10.5px] font-bold text-black/80 shrink-0">
+                        {ses.studyType}
                       </span>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-                      {sess.startedAt && sess.endedAt && (
-                        <span className="font-mono">
-                          {sess.startedAt.slice(0, 5)} ~ {sess.endedAt.slice(0, 5)}
-                        </span>
-                      )}
-                      {sess.memo && <span>· {sess.memo}</span>}
-                    </div>
+                    )}
+                    <span className="font-semibold text-black truncate">
+                      {ses.title || '학습 기록'}
+                    </span>
+                    {ses.startTime && (
+                      <span className="font-mono text-[10.5px] text-black/45 shrink-0 hidden sm:inline">
+                        {ses.startTime.slice(0, 5)}
+                        {ses.endTime ? `~${ses.endTime.slice(0, 5)}` : ''}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-mono text-xs font-bold text-emerald-700">
-                      {formatDurationShort(sess.durationSec)}
+                    <span className="font-mono font-bold text-black">
+                      {formatHMS(ses.durationSec)}
                     </span>
                     <button
                       type="button"
-                      onClick={() => onDeleteSession(sess.id)}
-                      className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50"
+                      onClick={() => onDeleteSession(ses.id)}
+                      className="p-1.5 rounded-lg text-black/40 hover:text-rose-600 hover:bg-rose-50"
                       title="기록 삭제"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -572,9 +662,9 @@ export default function StudyTimerView({
                   </div>
                 </div>
               );
-            })
-          )}
-        </div>
+            })}
+          </div>
+        )}
       </section>
     </div>
   );
